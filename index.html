@@ -690,8 +690,11 @@
           <div class="qr-caption">Scan from phone to auto-connect</div>
         </div>
         <div class="row" style="justify-content:space-between;">
-          <span class="muted" style="font-size:11px;" id="roomSubText">Click code to copy</span>
-          <button class="ctrl-btn" id="disconnectBtn">Disconnect</button>
+          <span class="muted" style="font-size:11px;flex:1;min-width:0;" id="roomSubText">Click code to copy</span>
+          <div class="row" style="gap:6px;flex-shrink:0;">
+            <button class="ctrl-btn" id="retryBtn" title="Retry connection">Retry</button>
+            <button class="ctrl-btn" id="disconnectBtn">Disconnect</button>
+          </div>
         </div>
       </div>
     </div>
@@ -1506,8 +1509,16 @@
       // ============================================================
       let peer = null;
       let conn = null;
+      let connReady = false;
+      let isClosingPeer = false;
       let localChannel = null;
       let transferResetTimer = null;
+      let signalTimer = null;
+      let connectWatchTimer = null;
+      let retryTimer = null;
+      let reconnectTimer = null;
+      let icePollTimer = null;
+      let sessionSeq = 0;
       let activeRoomCode = '';
       let activeRoomId = '';
       let activeRoomRole = 'host';
@@ -1516,10 +1527,44 @@
       let decryptQueue = Promise.resolve();
       const incomingFiles = {};
       const CHUNK_SIZE = 48 * 1024;
+      const PEER_OPTIONS = {
+        host: '0.peerjs.com',
+        port: 443,
+        path: '/',
+        secure: true,
+        pingInterval: 5000,
+        config: {
+          iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+            { urls: 'stun:stun2.l.google.com:19302' },
+            { urls: 'stun:stun.cloudflare.com:3478' },
+            { urls: 'stun:global.stun.twilio.com:3478' }
+          ],
+          iceCandidatePoolSize: 10
+        }
+      };
       const progressBar = document.getElementById('progressBar');
       const progressFill = document.getElementById('progressFill');
       const progressText = document.getElementById('progressText');
       const chatBox = document.getElementById('chatBox');
+
+      function isConnReady() {
+        return Boolean(conn && (conn.open || connReady));
+      }
+
+      function clearConnTimers() {
+        clearTimeout(signalTimer);
+        clearTimeout(connectWatchTimer);
+        clearTimeout(retryTimer);
+        clearTimeout(reconnectTimer);
+        clearInterval(icePollTimer);
+        signalTimer = null;
+        connectWatchTimer = null;
+        retryTimer = null;
+        reconnectTimer = null;
+        icePollTimer = null;
+      }
 
       function isWebSocketBlockedError(err) {
         if (!err) return false;
@@ -1562,7 +1607,7 @@
         if (isWebSocketBlockedError(event.reason)) {
           event.preventDefault();
           sandboxFallbackMode = true;
-          if (activeRoomId && (!conn || !conn.open)) {
+          if (activeRoomId && !isConnReady()) {
             activateLocalFallback(activeRoomId, activeRoomCode, activeRoomRole, activeShowCode);
           }
         }
@@ -1572,7 +1617,7 @@
         if (isWebSocketBlockedError(event.error || event.message)) {
           event.preventDefault();
           sandboxFallbackMode = true;
-          if (activeRoomId && (!conn || !conn.open)) {
+          if (activeRoomId && !isConnReady()) {
             activateLocalFallback(activeRoomId, activeRoomCode, activeRoomRole, activeShowCode);
           }
         }
@@ -1656,6 +1701,9 @@
       }
 
       function cleanupPeer() {
+        clearConnTimers();
+        connReady = false;
+        isClosingPeer = true;
         if (conn) {
           try { conn.close(); } catch (err) {}
           conn = null;
@@ -1668,6 +1716,29 @@
           try { peer.destroy(); } catch (err) {}
           peer = null;
         }
+        isClosingPeer = false;
+      }
+
+      // Release room ID cleanly on tab close/refresh (including iOS Safari pagehide)
+      window.addEventListener('pagehide', cleanupPeer);
+
+      function bindDisconnectReconnect(currentPeer) {
+        currentPeer.on('disconnected', () => {
+          if (isClosingPeer || peer !== currentPeer || currentPeer.destroyed) return;
+          if (!connReady) {
+            setConnState('waiting', 'Reconnecting...');
+            document.getElementById('roomSubText').textContent = 'Relay dropped — reconnecting...';
+          }
+          clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(() => {
+            if (isClosingPeer || peer !== currentPeer || currentPeer.destroyed) return;
+            try {
+              if (currentPeer.disconnected && !currentPeer.destroyed) {
+                currentPeer.reconnect();
+              }
+            } catch (err) {}
+          }, 900);
+        });
       }
 
       const QR_BASE_URL = 'https://jingerlab.github.io/voyage/';
@@ -1765,8 +1836,19 @@
         }
       }
 
-      function handleDecryptedMessage(payload) {
+      function handleDecryptedMessage(payload, activeConn) {
         if (!payload || !payload.t) return;
+
+        // Silent handshake frames ensure both sides flip to Connected even if an open event lags
+        if (payload.t === 'hello') {
+          if (activeConn && cryptoKey) {
+            encryptPayload({ t: 'hello-ack' })
+              .then((pkt) => { try { activeConn.send(pkt); } catch (err) {} })
+              .catch(() => {});
+          }
+          return;
+        }
+        if (payload.t === 'hello-ack') return;
 
         if (payload.t === 'msg') {
           addChatMessage({ dir: 'in', text: payload.text });
@@ -1818,31 +1900,102 @@
         }
       }
 
+      function watchIceState(c, isOpenedFn) {
+        clearInterval(icePollTimer);
+        let polls = 0;
+        let boundPc = null;
+
+        const bindPc = (pc) => {
+          if (!pc || pc === boundPc) return;
+          boundPc = pc;
+          const onState = () => {
+            if (conn !== c || isOpenedFn()) return;
+            const st = pc.iceConnectionState || pc.connectionState;
+            if (st === 'checking' || st === 'new') {
+              setConnState('waiting', 'Pairing...');
+              document.getElementById('roomSubText').textContent = 'Establishing direct link...';
+            } else if (st === 'failed') {
+              clearTimeout(connectWatchTimer);
+              setConnState('waiting', 'Link blocked');
+              document.getElementById('roomSubText').textContent = 'Direct P2P blocked — try same Wi-Fi or Retry';
+              showToast('Direct link blocked — try same Wi-Fi');
+            }
+          };
+          pc.addEventListener('iceconnectionstatechange', onState);
+          pc.addEventListener('connectionstatechange', onState);
+          onState();
+        };
+
+        if (c.peerConnection) {
+          bindPc(c.peerConnection);
+          return;
+        }
+        icePollTimer = setInterval(() => {
+          polls += 1;
+          if (conn !== c || isOpenedFn() || polls > 25) {
+            clearInterval(icePollTimer);
+            icePollTimer = null;
+            return;
+          }
+          if (c.peerConnection) {
+            clearInterval(icePollTimer);
+            icePollTimer = null;
+            bindPc(c.peerConnection);
+          }
+        }, 200);
+      }
+
       function attachConnection(c, openLabel = 'Connected · Encrypted') {
         conn = c;
+        connReady = false;
         decryptQueue = Promise.resolve();
+        let didOpen = false;
 
         const handleOpen = () => {
-          if (conn !== c) return;
+          if (conn !== c || didOpen) return;
+          didOpen = true;
+          connReady = true;
+          clearTimeout(signalTimer);
+          clearTimeout(connectWatchTimer);
+          clearInterval(icePollTimer);
           setConnState('online', openLabel);
           document.getElementById('roomSubText').textContent = 'Encrypted link active';
           playChime();
           showToast('Devices paired');
+          if (cryptoKey) {
+            encryptPayload({ t: 'hello' })
+              .then((pkt) => { try { if (conn === c) c.send(pkt); } catch (err) {} })
+              .catch(() => {});
+          }
         };
+
+        watchIceState(c, () => didOpen);
+
+        clearTimeout(connectWatchTimer);
+        connectWatchTimer = setTimeout(() => {
+          if (conn !== c || didOpen) return;
+          setConnState('waiting', 'Still waiting...');
+          document.getElementById('roomSubText').textContent = 'Taking long — check Wi-Fi or tap Retry';
+        }, 16000);
 
         c.on('open', handleOpen);
         if (c.open) handleOpen();
 
         c.on('close', () => {
           if (conn === c) {
+            connReady = false;
+            clearTimeout(connectWatchTimer);
+            clearInterval(icePollTimer);
             setConnState('waiting', activeShowCode && activeRoomCode ? `${activeRoomCode} · Disconnected` : 'Waiting...');
-            document.getElementById('roomSubText').textContent = 'Peer disconnected';
+            document.getElementById('roomSubText').textContent = 'Peer disconnected — tap Retry';
           }
         });
 
         c.on('error', (err) => {
           if (conn !== c) return;
+          clearTimeout(connectWatchTimer);
           setConnState('waiting', 'Connection error');
+          document.getElementById('roomSubText').textContent = 'Link error — tap Retry';
           showToast(`Link error: ${(err && (err.type || err.message)) || 'retry'}`);
         });
 
@@ -1851,7 +2004,8 @@
           decryptQueue = decryptQueue.then(async () => {
             try {
               const payload = await decryptPayload(packet);
-              handleDecryptedMessage(payload);
+              if (!didOpen) handleOpen();
+              handleDecryptedMessage(payload, c);
             } catch (err) {
               showToast('Decryption error — check your code');
             }
@@ -1859,16 +2013,14 @@
         });
       }
 
-      async function hostRoomWithCode(code, showCode, showQr) {
+      async function hostRoomWithCode(code, showCode, showQr, attempt = 0) {
+        const mySeq = ++sessionSeq;
         const normalized = code.trim().toUpperCase();
         try {
           cleanupPeer();
-          const roomId = await deriveRoomId(normalized);
           activeRoomCode = normalized;
-          activeRoomId = roomId;
           activeRoomRole = 'host';
           activeShowCode = showCode;
-          await deriveKeyFromCode(normalized);
           document.getElementById('pairControls').style.display = 'none';
           document.getElementById('roomActiveBox').style.display = 'flex';
           document.getElementById('roomCodeText').textContent = showCode ? normalized : '••••••';
@@ -1877,18 +2029,23 @@
           } else {
             document.getElementById('qrWrapper').classList.remove('show');
           }
+          document.getElementById('roomSubText').textContent = 'Connecting to relay...';
+          setConnState('waiting', 'Starting relay...');
+
+          const roomId = await deriveRoomId(normalized);
+          if (mySeq !== sessionSeq) return;
+          activeRoomId = roomId;
+          await deriveKeyFromCode(normalized);
+          if (mySeq !== sessionSeq) return;
 
           if (typeof Peer === 'undefined' || isCanvasWebSocketBlocked()) {
             activateLocalFallback(roomId, normalized, 'host', showCode);
             return;
           }
 
-          document.getElementById('roomSubText').textContent = showCode ? 'Waiting for other device' : 'Waiting...';
-          setConnState('waiting', showCode ? `${normalized} · Waiting` : 'Waiting...');
-
           let currentPeer;
           try {
-            currentPeer = new Peer(`voyage-${roomId}`);
+            currentPeer = new Peer(`voyage-${roomId}`, PEER_OPTIONS);
             peer = currentPeer;
           } catch (err) {
             if (isWebSocketBlockedError(err)) {
@@ -1898,36 +2055,196 @@
             throw err;
           }
 
+          bindDisconnectReconnect(currentPeer);
+
+          signalTimer = setTimeout(() => {
+            if (mySeq !== sessionSeq || peer !== currentPeer || currentPeer.open || connReady) return;
+            document.getElementById('roomSubText').textContent = 'Relay slow — tap Retry or wait';
+          }, 12000);
+
+          currentPeer.on('open', () => {
+            if (mySeq !== sessionSeq || peer !== currentPeer) return;
+            clearTimeout(signalTimer);
+            document.getElementById('roomSubText').textContent = showCode
+              ? 'Ready — scan QR or enter code'
+              : 'Ready — waiting for other device';
+            setConnState('waiting', showCode ? `${normalized} · Waiting` : 'Waiting...');
+          });
+
           currentPeer.on('connection', (c) => {
-            if (peer !== currentPeer) return;
+            if (mySeq !== sessionSeq || peer !== currentPeer) return;
+            if (conn && conn !== c && !connReady) {
+              try { conn.close(); } catch (err) {}
+            }
             attachConnection(c, 'Connected · Encrypted');
           });
+
           currentPeer.on('error', (err) => {
-            if (peer !== currentPeer) return;
+            if (mySeq !== sessionSeq || peer !== currentPeer) return;
             if (isWebSocketBlockedError(err)) {
               activateLocalFallback(roomId, normalized, 'host', showCode);
               return;
             }
+            // Race condition: other device already claimed this room ID — join it instead
+            if (err && err.type === 'unavailable-id') {
+              if (attempt < 4 && !connReady) {
+                document.getElementById('roomSubText').textContent = 'Joining existing session...';
+                retryTimer = setTimeout(() => {
+                  if (mySeq === sessionSeq && !connReady) {
+                    joinRoomWithCode(normalized, showCode, attempt + 1);
+                  }
+                }, 350 + Math.floor(Math.random() * 450));
+                return;
+              }
+              setConnState('waiting', 'Room busy');
+              document.getElementById('roomSubText').textContent = 'Session busy — wait a moment or Retry';
+              return;
+            }
+            if (err && err.type === 'network') {
+              document.getElementById('roomSubText').textContent = 'Network issue — tap Retry';
+              setConnState('waiting', 'Network issue');
+              return;
+            }
             setConnState('offline', `Error: ${err.type || 'connection'}`);
+            document.getElementById('roomSubText').textContent = 'Connection failed — tap Retry';
             showToast(`Connection error: ${err.type || 'failed'}`);
           });
         } catch (err) {
+          if (mySeq !== sessionSeq) return;
           if (isWebSocketBlockedError(err)) {
             const fallbackCode = normalized || generateCode();
             const fallbackId = activeRoomId || await deriveRoomId(fallbackCode);
             activateLocalFallback(fallbackId, fallbackCode, 'host', showCode);
           } else {
             setConnState('offline', 'Connection failed');
+            document.getElementById('roomSubText').textContent = 'Could not start — tap Retry';
             showToast('Could not start room');
           }
         }
       }
 
       function hostRoom() {
-        return hostRoomWithCode(generateCode(), true, true);
+        return hostRoomWithCode(generateCode(), true, true, 0);
       }
 
-      async function joinRoom(optionalCode) {
+      async function joinRoomWithCode(code, showCode, attempt = 0) {
+        const mySeq = ++sessionSeq;
+        let roomId = '';
+        let didPromoteToHost = false;
+        try {
+          cleanupPeer();
+          activeRoomCode = code;
+          activeRoomRole = 'join';
+          activeShowCode = showCode;
+          document.getElementById('joinInput').value = '';
+          document.getElementById('pairControls').style.display = 'none';
+          document.getElementById('roomActiveBox').style.display = 'flex';
+          document.getElementById('roomCodeText').textContent = showCode ? code : '••••••';
+          document.getElementById('qrWrapper').classList.remove('show');
+          document.getElementById('roomSubText').textContent = 'Connecting to relay...';
+          setConnState('waiting', 'Connecting...');
+
+          roomId = await deriveRoomId(code);
+          if (mySeq !== sessionSeq) return;
+          activeRoomId = roomId;
+          await deriveKeyFromCode(code);
+          if (mySeq !== sessionSeq) return;
+
+          if (typeof Peer === 'undefined' || isCanvasWebSocketBlocked()) {
+            activateLocalFallback(roomId, code, 'join', showCode);
+            return;
+          }
+
+          const clientId = `voyage-c-${generateCode()}-${Date.now().toString(36).slice(-4)}`;
+          let currentPeer;
+          try {
+            currentPeer = new Peer(clientId, PEER_OPTIONS);
+            peer = currentPeer;
+          } catch (err) {
+            if (isWebSocketBlockedError(err)) {
+              activateLocalFallback(roomId, code, 'join', showCode);
+              return;
+            }
+            throw err;
+          }
+
+          bindDisconnectReconnect(currentPeer);
+
+          signalTimer = setTimeout(() => {
+            if (mySeq !== sessionSeq || peer !== currentPeer || currentPeer.open || connReady) return;
+            document.getElementById('roomSubText').textContent = 'Relay slow — tap Retry or wait';
+          }, 12000);
+
+          currentPeer.on('open', () => {
+            if (mySeq !== sessionSeq || peer !== currentPeer) return;
+            clearTimeout(signalTimer);
+            document.getElementById('roomSubText').textContent = 'Pairing with other device...';
+            try {
+              const dc = currentPeer.connect(`voyage-${roomId}`, {
+                reliable: true,
+                serialization: 'json'
+              });
+              attachConnection(dc, 'Connected · Encrypted');
+            } catch (err) {
+              if (isWebSocketBlockedError(err)) {
+                activateLocalFallback(roomId, code, 'join', showCode);
+              } else {
+                setConnState('offline', 'Connection failed');
+                document.getElementById('roomSubText').textContent = 'Could not connect — tap Retry';
+                showToast('Could not connect to peer');
+              }
+            }
+          });
+
+          currentPeer.on('error', (err) => {
+            if (mySeq !== sessionSeq || peer !== currentPeer) return;
+            if (isWebSocketBlockedError(err)) {
+              activateLocalFallback(roomId, code, 'join', showCode);
+              return;
+            }
+            if (err && err.type === 'peer-unavailable' && !connReady) {
+              // Give a QR-paired host a brief chance to finish registering/reconnecting first
+              if (showCode && attempt < 2) {
+                document.getElementById('roomSubText').textContent = 'Looking for host...';
+                retryTimer = setTimeout(() => {
+                  if (mySeq === sessionSeq && !connReady) {
+                    joinRoomWithCode(code, showCode, attempt + 1);
+                  }
+                }, 2000);
+                return;
+              }
+              if (!didPromoteToHost && attempt < 4) {
+                didPromoteToHost = true;
+                hostRoomWithCode(code, showCode, false, attempt + 1);
+                return;
+              }
+              setConnState('waiting', 'Peer not found');
+              document.getElementById('roomSubText').textContent = 'Other device not ready — tap Retry';
+              return;
+            }
+            if (err && err.type === 'network') {
+              document.getElementById('roomSubText').textContent = 'Network issue — tap Retry';
+              setConnState('waiting', 'Network issue');
+              return;
+            }
+            setConnState('offline', `Error: ${err.type || 'connection'}`);
+            document.getElementById('roomSubText').textContent = 'Could not connect — tap Retry';
+            showToast(`Could not connect (${err.type || 'failed'})`);
+          });
+        } catch (err) {
+          if (mySeq !== sessionSeq) return;
+          if (isWebSocketBlockedError(err)) {
+            const fallbackId = roomId || activeRoomId || await deriveRoomId(code);
+            activateLocalFallback(fallbackId, code, 'join', showCode);
+          } else {
+            setConnState('offline', 'Connection failed');
+            document.getElementById('roomSubText').textContent = 'Could not connect — tap Retry';
+            showToast('Could not connect');
+          }
+        }
+      }
+
+      function joinRoom(optionalCode) {
         const isFromQr = typeof optionalCode === 'string';
         const raw = isFromQr ? optionalCode : document.getElementById('joinInput').value;
         const code = raw.trim().toUpperCase();
@@ -1935,91 +2252,27 @@
           showToast('Enter a valid code');
           return;
         }
-        const showCode = isFromQr;
-        let roomId = '';
-        let didPromoteToHost = false;
-        try {
-          cleanupPeer();
-          roomId = await deriveRoomId(code);
-          activeRoomCode = code;
-          activeRoomId = roomId;
-          activeRoomRole = 'join';
-          activeShowCode = showCode;
-          await deriveKeyFromCode(code);
-          document.getElementById('joinInput').value = '';
-          document.getElementById('pairControls').style.display = 'none';
-          document.getElementById('roomActiveBox').style.display = 'flex';
-          document.getElementById('roomCodeText').textContent = showCode ? code : '••••••';
-          document.getElementById('qrWrapper').classList.remove('show');
+        return joinRoomWithCode(code, isFromQr, 0);
+      }
 
-          if (typeof Peer === 'undefined' || isCanvasWebSocketBlocked()) {
-            activateLocalFallback(roomId, code, 'join', showCode);
-            return;
-          }
-
-          document.getElementById('roomSubText').textContent = 'Connecting...';
-          setConnState('waiting', 'Connecting...');
-
-          const clientId = `voyage-c-${generateCode()}-${Date.now().toString(36).slice(-4)}`;
-          let currentPeer;
-          try {
-            currentPeer = new Peer(clientId);
-            peer = currentPeer;
-          } catch (err) {
-            if (isWebSocketBlockedError(err)) {
-              activateLocalFallback(roomId, code, 'join', showCode);
-              return;
-            }
-            throw err;
-          }
-
-          currentPeer.on('open', () => {
-            if (peer !== currentPeer) return;
-            try {
-              attachConnection(currentPeer.connect(`voyage-${roomId}`), 'Connected · Encrypted');
-            } catch (err) {
-              if (isWebSocketBlockedError(err)) {
-                activateLocalFallback(roomId, code, 'join', showCode);
-              } else {
-                setConnState('offline', 'Connection failed');
-                showToast('Could not connect to peer');
-              }
-            }
-          });
-
-          currentPeer.on('error', (err) => {
-            if (peer !== currentPeer) return;
-            if (isWebSocketBlockedError(err)) {
-              activateLocalFallback(roomId, code, 'join', showCode);
-              return;
-            }
-            // If no peer is waiting on this code yet, open it as host so the other device connects cleanly
-            if (err && err.type === 'peer-unavailable' && !didPromoteToHost && activeRoomCode === code && (!conn || !conn.open)) {
-              didPromoteToHost = true;
-              hostRoomWithCode(code, showCode, false);
-              return;
-            }
-            setConnState('offline', `Error: ${err.type || 'connection'}`);
-            showToast(`Could not connect (${err.type || 'failed'})`);
-          });
-        } catch (err) {
-          if (isWebSocketBlockedError(err)) {
-            const fallbackId = roomId || activeRoomId || await deriveRoomId(code);
-            activateLocalFallback(fallbackId, code, 'join', showCode);
-          } else {
-            setConnState('offline', 'Connection failed');
-            showToast('Could not connect');
-          }
+      function retryConnection() {
+        if (!activeRoomCode) return;
+        if (activeRoomRole === 'host' && activeShowCode) {
+          hostRoomWithCode(activeRoomCode, true, true, 0);
+        } else {
+          joinRoomWithCode(activeRoomCode, activeShowCode, 0);
         }
       }
 
       document.getElementById('hostBtn').addEventListener('click', hostRoom);
       document.getElementById('joinBtn').addEventListener('click', () => joinRoom());
+      document.getElementById('retryBtn').addEventListener('click', retryConnection);
       document.getElementById('joinInput').addEventListener('keydown', (e) => {
         if (e.key === 'Enter') joinRoom();
       });
 
       document.getElementById('disconnectBtn').addEventListener('click', () => {
+        sessionSeq += 1;
         cleanupPeer();
         clearTimeout(transferResetTimer);
         transferActive = false;
@@ -2044,8 +2297,8 @@
         }
       });
 
-      // Auto-connect if opened via QR link (?code=CODE)
-      window.addEventListener('DOMContentLoaded', () => {
+      // Auto-connect if opened via QR link (?code=CODE), safe even if DOMContentLoaded already fired
+      function checkAutoConnectFromUrl() {
         try {
           const params = new URLSearchParams(window.location.search);
           const autoCode = params.get('code');
@@ -2055,14 +2308,19 @@
             joinRoom(autoCode);
           }
         } catch (err) {}
-      });
+      }
+      if (document.readyState === 'loading') {
+        window.addEventListener('DOMContentLoaded', checkAutoConnectFromUrl);
+      } else {
+        checkAutoConnectFromUrl();
+      }
 
       // Encrypted messaging
       async function sendMsg() {
         const input = document.getElementById('chatInput');
         const text = input.value.trim();
         if (!text) return;
-        if (!conn || !conn.open || !cryptoKey) {
+        if (!isConnReady() || !cryptoKey) {
           showToast('Connect two devices first');
           return;
         }
@@ -2085,7 +2343,7 @@
       // Multi-file chunked encrypted cargo drop
       async function sendFiles(fileList) {
         if (!fileList || !fileList.length) return;
-        if (!conn || !conn.open || !cryptoKey) {
+        if (!isConnReady() || !cryptoKey) {
           showToast('Connect two devices to send files');
           return;
         }
