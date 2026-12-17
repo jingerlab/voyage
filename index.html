@@ -131,6 +131,25 @@
       justify-content: center;
     }
 
+    .menu-badge {
+      display: none;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 10.5px;
+      font-weight: 700;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+    }
+
+    .menu-badge.show {
+      display: inline-flex;
+    }
+
     .status-dot {
       width: 8px;
       height: 8px;
@@ -472,6 +491,12 @@
       gap: 8px;
     }
 
+    .msg-status {
+      font-size: 9.5px;
+      opacity: 0.85;
+      white-space: nowrap;
+    }
+
     .msg-action {
       background: transparent;
       border: none;
@@ -599,6 +624,11 @@
       transform: translateX(-50%) translateY(0);
     }
 
+    .toast.clickable {
+      pointer-events: auto;
+      cursor: pointer;
+    }
+
     @media (max-width: 560px) {
       .top-bar {
         top: 10px;
@@ -648,7 +678,7 @@
       <button class="pill icon-pill" id="themeBtn" title="Toggle Day / Night">🌙</button>
       <button class="pill icon-pill" id="soundBtn" title="Toggle Ocean Audio">🔊</button>
       <button class="pill icon-pill" id="hornBtn" title="Ship Foghorn (Space)">📯</button>
-      <button class="pill" id="menuToggleBtn" title="Toggle Drawer (H / Esc)">☰ Menu</button>
+      <button class="pill" id="menuToggleBtn" title="Toggle Drawer (H / Esc)">☰ Menu <span class="menu-badge" id="unreadBadge">0</span></button>
     </div>
   </div>
 
@@ -743,7 +773,7 @@
         </div>
       </div>
       <div class="row">
-        <input type="text" class="input-box" id="chatInput" placeholder="Write a note or paste a link..." autocomplete="off" />
+        <input type="text" class="input-box" id="chatInput" placeholder="Write a note or link (Enter)..." autocomplete="off" />
         <button class="btn-primary" id="sendMsgBtn">Send</button>
       </div>
       <div class="drop-zone" id="dropZone">
@@ -790,11 +820,26 @@
       const spdReadout = document.getElementById('spdReadout');
 
       let toastTimer = null;
-      function showToast(msg) {
+      let toastAction = null;
+      toastEl.addEventListener('click', () => {
+        if (toastAction) {
+          const fn = toastAction;
+          toastAction = null;
+          toastEl.classList.remove('show', 'clickable');
+          fn();
+        }
+      });
+
+      function showToast(msg, onClick = null) {
         toastEl.textContent = msg;
+        toastAction = typeof onClick === 'function' ? onClick : null;
+        toastEl.classList.toggle('clickable', Boolean(toastAction));
         toastEl.classList.add('show');
         clearTimeout(toastTimer);
-        toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+        toastTimer = setTimeout(() => {
+          toastEl.classList.remove('show', 'clickable');
+          toastAction = null;
+        }, toastAction ? 4200 : 2600);
       }
 
       // Reliable iFrame-safe clipboard copy helper
@@ -882,6 +927,20 @@
       let transferActive = false;
       let transferProgress = 0;  // 0 .. 1
       let crateOpacity = 0;
+      const deckParcels = [];    // Brief floating dispatch parcels when messages or files move
+
+      function spawnDeckParcel(label, dir = 'in') {
+        const clean = String(label || 'Cargo').trim();
+        deckParcels.push({
+          label: clean.length > 18 ? clean.slice(0, 17) + '…' : clean,
+          dir,
+          side: dir === 'out' ? 1 : -1,
+          age: 0,
+          maxAge: 4.2,
+          seed: Math.random() * Math.PI * 2
+        });
+        if (deckParcels.length > 4) deckParcels.shift();
+      }
 
       // Pointer drag state for direct helm wheel steering
       let isDraggingWheel = false;
@@ -971,14 +1030,14 @@
 
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
-          drawer.classList.toggle('hidden');
+          toggleDrawer();
           return;
         }
         if (isTypingTarget(e.target)) return;
 
         const key = e.key.toLowerCase();
         if (key === 'h') {
-          drawer.classList.toggle('hidden');
+          toggleDrawer();
           return;
         }
         if (e.code === 'Space') {
@@ -1245,39 +1304,74 @@
           [587.33, 880].forEach((freq, i) => {
             const osc = audioCtx.createOscillator();
             const g = audioCtx.createGain();
+            const start = now + i * 0.09;
             osc.type = 'sine';
-            osc.frequency.setValueAtTime(freq, now + i * 0.08);
-            g.gain.setValueAtTime(0.0001, now + i * 0.08);
-            g.gain.linearRampToValueAtTime(0.09, now + i * 0.08 + 0.03);
-            g.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.08 + 0.85);
+            osc.frequency.setValueAtTime(freq, start);
+            g.gain.setValueAtTime(0.0001, start);
+            g.gain.linearRampToValueAtTime(0.14, start + 0.02);
+            g.gain.exponentialRampToValueAtTime(0.0001, start + 0.42);
             osc.connect(g);
             g.connect(masterGain);
-            osc.start(now + i * 0.08);
-            osc.stop(now + i * 0.08 + 0.9);
+            osc.start(start);
+            osc.stop(start + 0.45);
           });
         } catch (err) {}
       }
 
-      // Attempt starting sound on load and unlock automatically on first interaction
-      initAudio();
+      // Initialize audio immediately where allowed and unlock on first user interaction
       window.addEventListener('pointerdown', unlockAudio, { once: true });
       window.addEventListener('keydown', unlockAudio, { once: true });
+      unlockAudio();
+      updateAudioUI();
 
       // ============================================================
-      // 5. UI THEME, MENU & CONTROLS
+      // 5. UI CONTROLS, THEME SYNC & DRAWER
       // ============================================================
+      let lastLightTheme = null;
+      const themeBtnEl = document.getElementById('themeBtn');
+
       function syncThemeButtons() {
         const isLight = dayFactor > 0.5;
+        if (isLight === lastLightTheme) return;
+        lastLightTheme = isLight;
         document.body.classList.toggle('light-theme', isLight);
-        document.getElementById('themeBtn').textContent = isLight ? '☀️' : '🌙';
+        if (themeBtnEl) {
+          themeBtnEl.textContent = isLight ? '🌙' : '☀️';
+        }
       }
 
-      document.getElementById('menuToggleBtn').addEventListener('click', () => {
-        drawer.classList.toggle('hidden');
-      });
-      document.getElementById('statusPill').addEventListener('click', () => {
-        drawer.classList.toggle('hidden');
-      });
+      let unreadCount = 0;
+      const unreadBadge = document.getElementById('unreadBadge');
+
+      function updateUnreadBadge() {
+        if (!unreadBadge) return;
+        unreadBadge.textContent = unreadCount > 9 ? '9+' : String(unreadCount);
+        unreadBadge.classList.toggle('show', unreadCount > 0);
+      }
+
+      function openDrawer(scrollToChat = false) {
+        drawer.classList.remove('hidden');
+        unreadCount = 0;
+        updateUnreadBadge();
+        const box = document.getElementById('chatBox');
+        if (box) {
+          box.scrollTop = box.scrollHeight;
+          if (scrollToChat) {
+            box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        }
+      }
+
+      function toggleDrawer() {
+        if (drawer.classList.contains('hidden')) {
+          openDrawer(false);
+        } else {
+          drawer.classList.add('hidden');
+        }
+      }
+
+      document.getElementById('menuToggleBtn').addEventListener('click', toggleDrawer);
+      document.getElementById('statusPill').addEventListener('click', toggleDrawer);
 
       document.getElementById('themeBtn').addEventListener('click', () => {
         ambienceMode = dayFactor > 0.5 ? 'dark' : 'light';
@@ -1418,64 +1512,106 @@
         };
         openReq.onsuccess = (e) => {
           db = e.target.result;
+          restoreChatFromVault();
           renderVault();
         };
       } catch (err) {
         db = null;
       }
 
-      function saveToVault(record) {
-        if (!db) return;
+      let chatRestored = false;
+      function restoreChatFromVault() {
+        if (!db || chatRestored) return;
+        chatRestored = true;
+        try {
+          const tx = db.transaction('items', 'readonly');
+          const req = tx.objectStore('items').getAll();
+          req.onsuccess = () => {
+            const items = (req.result || []).sort((a, b) => a.ts - b.ts).slice(-30);
+            items.forEach((item) => {
+              if (item.kind === 'file' && item.blob) {
+                addChatMessage({
+                  dir: item.dir || 'in',
+                  fileBlob: item.blob,
+                  fileName: item.name,
+                  fileSize: item.size,
+                  ts: item.ts
+                });
+              } else if (item.kind === 'msg' && item.text) {
+                addChatMessage({
+                  dir: item.dir || 'in',
+                  text: item.text,
+                  ts: item.ts
+                });
+              }
+            });
+          };
+        } catch (err) {}
+      }
+
+      function triggerDownloadBlob(blob, filename) {
+        if (!blob) return;
+        try {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = filename || 'voyage-file';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
+        } catch (err) {
+          showToast('Download failed');
+        }
+      }
+
+      function saveToVault(entry) {
+        if (!db || !entry) return;
         try {
           const tx = db.transaction('items', 'readwrite');
           tx.objectStore('items').add({
-            ...record,
-            ts: Date.now()
+            ...entry,
+            ts: entry.ts || Date.now()
           });
           tx.oncomplete = () => renderVault();
         } catch (err) {}
       }
 
-      function triggerDownloadBlob(blob, filename) {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename || 'cargo-file';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
-      }
-
       function renderVault() {
         const list = document.getElementById('vaultList');
-        if (!db) return;
+        if (!list) return;
+        if (!db) {
+          list.innerHTML = '<div class="muted" style="font-size:11px;text-align:center;padding:6px 0;">Vault unavailable in this browser.</div>';
+          return;
+        }
         try {
           const tx = db.transaction('items', 'readonly');
           const req = tx.objectStore('items').getAll();
           req.onsuccess = () => {
-            const items = (req.result || []).sort((a, b) => b.ts - a.ts).slice(0, 40);
+            const items = (req.result || []).sort((a, b) => (b.ts || 0) - (a.ts || 0));
             list.innerHTML = '';
             if (!items.length) {
               list.innerHTML = '<div class="muted" style="font-size:11px;text-align:center;padding:6px 0;">No saved items yet.</div>';
               return;
             }
-            items.forEach((item) => {
+            items.slice(0, 40).forEach((item) => {
               const row = document.createElement('div');
               row.className = 'vault-item';
 
-              const name = document.createElement('div');
+              const name = document.createElement('span');
               name.className = 'vault-name';
               if (item.kind === 'file') {
-                name.textContent = `📦 ${item.name} (${formatBytes(item.size)})`;
+                name.textContent = `📦 ${item.name || 'file'} (${formatBytes(item.size)})`;
               } else {
-                name.textContent = `💬 ${item.text}`;
+                name.textContent = `📝 ${item.text || ''}`;
               }
+              row.appendChild(name);
 
               const btn = document.createElement('button');
               btn.className = 'ctrl-btn';
               btn.style.padding = '4px 8px';
               btn.style.fontSize = '10.5px';
+              btn.style.flexShrink = '0';
               if (item.kind === 'file' && item.blob) {
                 btn.textContent = 'Save';
                 btn.addEventListener('click', () => triggerDownloadBlob(item.blob, item.name));
@@ -1483,9 +1619,8 @@
                 btn.textContent = 'Copy';
                 btn.addEventListener('click', () => copyText(item.text || '', 'Note copied'));
               }
-
-              row.appendChild(name);
               row.appendChild(btn);
+
               list.appendChild(row);
             });
           };
@@ -1499,14 +1634,20 @@
           tx.objectStore('items').clear();
           tx.oncomplete = () => {
             renderVault();
+            document.getElementById('chatBox').innerHTML =
+              '<div class="muted" style="font-size:11.5px;text-align:center;margin:auto;">Connect two devices to exchange encrypted notes, links, and files.</div>';
             showToast('Vault cleared');
           };
         } catch (err) {}
       });
 
       // ============================================================
-      // 8. PEERJS CONNECTION, QR CODE, SILENT FALLBACK & FILE DROP
+      // 8. PEERJS CONNECTION, AUTO-RECONNECT, QR CODE & FILE DROP
       // ============================================================
+      const SESSION_STORAGE_KEY = 'voyage_last_session';
+      const HEARTBEAT_MS = 6000;
+      const STALE_TIMEOUT_MS = 16000;
+
       let peer = null;
       let conn = null;
       let connReady = false;
@@ -1518,6 +1659,9 @@
       let retryTimer = null;
       let reconnectTimer = null;
       let icePollTimer = null;
+      let heartbeatTimer = null;
+      let lastPongAt = 0;
+      let autoRetryAttempt = 0;
       let sessionSeq = 0;
       let activeRoomCode = '';
       let activeRoomId = '';
@@ -1526,6 +1670,8 @@
       let sandboxFallbackMode = false;
       let decryptQueue = Promise.resolve();
       const incomingFiles = {};
+      const pendingMessages = [];
+      const msgStatusEls = new Map();
       const CHUNK_SIZE = 48 * 1024;
       const PEER_OPTIONS = {
         host: '0.peerjs.com',
@@ -1549,8 +1695,56 @@
       const progressText = document.getElementById('progressText');
       const chatBox = document.getElementById('chatBox');
 
+      function saveSession(code, role, showCode) {
+        try {
+          localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ code, role, showCode }));
+        } catch (err) {}
+      }
+
+      function loadSavedSession() {
+        try {
+          const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.code === 'string' && parsed.code.trim().length >= 4) {
+            return {
+              code: parsed.code.trim().toUpperCase(),
+              role: parsed.role === 'host' ? 'host' : 'join',
+              showCode: Boolean(parsed.showCode)
+            };
+          }
+        } catch (err) {}
+        return null;
+      }
+
+      function clearSavedSession() {
+        try {
+          localStorage.removeItem(SESSION_STORAGE_KEY);
+        } catch (err) {}
+      }
+
+      function getDataChannel(c) {
+        return c ? (c.dataChannel || c._dc || null) : null;
+      }
+
+      // Check real WebRTC data channel state when available so sends never drop silently
       function isConnReady() {
-        return Boolean(conn && (conn.open || connReady));
+        if (!conn) return false;
+        const dc = getDataChannel(conn);
+        if (dc) {
+          return dc.readyState === 'open';
+        }
+        return Boolean(conn.open || connReady);
+      }
+
+      function safeSendPacket(packet) {
+        if (!isConnReady()) return false;
+        try {
+          conn.send(packet);
+          return true;
+        } catch (err) {
+          return false;
+        }
       }
 
       function clearConnTimers() {
@@ -1559,11 +1753,35 @@
         clearTimeout(retryTimer);
         clearTimeout(reconnectTimer);
         clearInterval(icePollTimer);
+        clearInterval(heartbeatTimer);
         signalTimer = null;
         connectWatchTimer = null;
         retryTimer = null;
         reconnectTimer = null;
         icePollTimer = null;
+        heartbeatTimer = null;
+      }
+
+      function scheduleAutoRetry(customDelay = null, action = null) {
+        if (!activeRoomCode || isClosingPeer || isConnReady()) return;
+        clearTimeout(retryTimer);
+        const delays = [1600, 2600, 4200, 6500];
+        const delay = typeof customDelay === 'number'
+          ? customDelay
+          : delays[Math.min(autoRetryAttempt, delays.length - 1)] + Math.floor(Math.random() * 500);
+        if (typeof customDelay !== 'number') {
+          autoRetryAttempt += 1;
+        }
+        const seqSnapshot = sessionSeq;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (!activeRoomCode || isClosingPeer || isConnReady() || seqSnapshot !== sessionSeq) return;
+          if (action) {
+            action();
+          } else {
+            retryConnection(true);
+          }
+        }, delay);
       }
 
       function isWebSocketBlockedError(err) {
@@ -1722,10 +1940,33 @@
       // Release room ID cleanly on tab close/refresh (including iOS Safari pagehide)
       window.addEventListener('pagehide', cleanupPeer);
 
+      // Wake up and re-pair seamlessly when switching tabs, unlocking phone, or regaining Wi-Fi
+      function wakeReconnect() {
+        if (!activeRoomCode || isClosingPeer || isConnReady() || sandboxFallbackMode) return;
+        if (peer && !peer.destroyed) {
+          if (peer.disconnected) {
+            try { peer.reconnect(); } catch (err) {}
+            return;
+          }
+          // Healthy waiting host -> leave running undisturbed
+          if (peer.open && activeRoomRole === 'host' && !conn) return;
+          // Active join handshake still in progress -> let watchdog resolve it
+          const dc = getDataChannel(conn);
+          if (dc && dc.readyState === 'connecting') return;
+        }
+        autoRetryAttempt = 0;
+        scheduleAutoRetry(400);
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') wakeReconnect();
+      });
+      window.addEventListener('online', wakeReconnect);
+
       function bindDisconnectReconnect(currentPeer) {
         currentPeer.on('disconnected', () => {
           if (isClosingPeer || peer !== currentPeer || currentPeer.destroyed) return;
-          if (!connReady) {
+          if (!isConnReady()) {
             setConnState('waiting', 'Reconnecting...');
             document.getElementById('roomSubText').textContent = 'Relay dropped — reconnecting...';
           }
@@ -1736,7 +1977,9 @@
               if (currentPeer.disconnected && !currentPeer.destroyed) {
                 currentPeer.reconnect();
               }
-            } catch (err) {}
+            } catch (err) {
+              scheduleAutoRetry();
+            }
           }, 900);
         });
       }
@@ -1779,7 +2022,12 @@
         }
       }
 
-      function addChatMessage({ dir, text, fileBlob, fileName, fileSize }) {
+      function setMsgStatus(msgId, text) {
+        const el = msgStatusEls.get(msgId);
+        if (el) el.textContent = text;
+      }
+
+      function addChatMessage({ dir, text, fileBlob, fileName, fileSize, ts, status, msgId }) {
         // Remove initial empty placeholder if present
         if (chatBox.children.length === 1 && chatBox.firstElementChild.classList.contains('muted')) {
           chatBox.innerHTML = '';
@@ -1797,10 +2045,18 @@
 
         const meta = document.createElement('div');
         meta.className = 'msg-meta';
-        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const timeStr = new Date(ts || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         const timeSpan = document.createElement('span');
         timeSpan.textContent = timeStr;
         meta.appendChild(timeSpan);
+
+        if (status && msgId) {
+          const statusSpan = document.createElement('span');
+          statusSpan.className = 'msg-status';
+          statusSpan.textContent = status;
+          msgStatusEls.set(msgId, statusSpan);
+          meta.appendChild(statusSpan);
+        }
 
         const actionBtn = document.createElement('button');
         actionBtn.className = 'msg-action';
@@ -1836,10 +2092,30 @@
         }
       }
 
+      async function flushPendingMessages() {
+        if (!pendingMessages.length || !isConnReady() || !cryptoKey) return;
+        while (pendingMessages.length && isConnReady()) {
+          const item = pendingMessages.shift();
+          try {
+            const packet = await encryptPayload({ t: 'msg', id: item.id, text: item.text });
+            if (!safeSendPacket(packet)) {
+              pendingMessages.unshift(item);
+              break;
+            }
+            setMsgStatus(item.id, 'Sent ✓');
+            saveToVault({ kind: 'msg', dir: 'out', text: item.text });
+            spawnDeckParcel('Note', 'out');
+          } catch (err) {
+            setMsgStatus(item.id, 'Failed');
+          }
+        }
+      }
+
       function handleDecryptedMessage(payload, activeConn) {
         if (!payload || !payload.t) return;
+        lastPongAt = Date.now();
 
-        // Silent handshake frames ensure both sides flip to Connected even if an open event lags
+        // Silent handshake & keepalive frames
         if (payload.t === 'hello') {
           if (activeConn && cryptoKey) {
             encryptPayload({ t: 'hello-ack' })
@@ -1848,12 +2124,36 @@
           }
           return;
         }
-        if (payload.t === 'hello-ack') return;
+        if (payload.t === 'hello-ack' || payload.t === 'pong') return;
+        if (payload.t === 'ping') {
+          if (activeConn && cryptoKey) {
+            encryptPayload({ t: 'pong' })
+              .then((pkt) => { try { activeConn.send(pkt); } catch (err) {} })
+              .catch(() => {});
+          }
+          return;
+        }
+
+        if (payload.t === 'msg-ack' && payload.id) {
+          setMsgStatus(payload.id, 'Delivered ✓✓');
+          return;
+        }
 
         if (payload.t === 'msg') {
           addChatMessage({ dir: 'in', text: payload.text });
           saveToVault({ kind: 'msg', dir: 'in', text: payload.text });
+          spawnDeckParcel('Note', 'in');
           playChime();
+          if (payload.id && activeConn && cryptoKey) {
+            encryptPayload({ t: 'msg-ack', id: payload.id })
+              .then((pkt) => { try { activeConn.send(pkt); } catch (err) {} })
+              .catch(() => {});
+          }
+          if (drawer.classList.contains('hidden')) {
+            unreadCount += 1;
+            updateUnreadBadge();
+            showToast('📩 New note arrived — tap to read', () => openDrawer(true));
+          }
           return;
         }
 
@@ -1891,9 +2191,14 @@
           const blob = new Blob(entry.chunks, { type: entry.type });
           addChatMessage({ dir: 'in', fileBlob: blob, fileName: entry.name, fileSize: entry.size });
           saveToVault({ kind: 'file', dir: 'in', name: entry.name, size: entry.size, blob });
-          setTransferProgress(1, `Arrived: ${entry.name}`, false);
+          setTransferProgress(1, `Arrived: ${entry.name}`, true);
+          spawnDeckParcel(entry.name, 'in');
           playChime();
-          showToast(`Received ${entry.name}`);
+          if (drawer.classList.contains('hidden')) {
+            unreadCount += 1;
+            updateUnreadBadge();
+          }
+          showToast(`Received ${entry.name} — tap to open`, () => openDrawer(true));
           if (autoDownloadToggle.checked) {
             triggerDownloadBlob(blob, entry.name);
           }
@@ -1909,16 +2214,18 @@
           if (!pc || pc === boundPc) return;
           boundPc = pc;
           const onState = () => {
-            if (conn !== c || isOpenedFn()) return;
+            if (conn !== c) return;
             const st = pc.iceConnectionState || pc.connectionState;
-            if (st === 'checking' || st === 'new') {
+            if (!isOpenedFn() && (st === 'checking' || st === 'new')) {
               setConnState('waiting', 'Pairing...');
               document.getElementById('roomSubText').textContent = 'Establishing direct link...';
             } else if (st === 'failed') {
+              connReady = false;
               clearTimeout(connectWatchTimer);
-              setConnState('waiting', 'Link blocked');
-              document.getElementById('roomSubText').textContent = 'Direct P2P blocked — try same Wi-Fi or Retry';
-              showToast('Direct link blocked — try same Wi-Fi');
+              clearInterval(heartbeatTimer);
+              setConnState('waiting', 'Reconnecting...');
+              document.getElementById('roomSubText').textContent = 'Direct link dropped — retrying...';
+              scheduleAutoRetry();
             }
           };
           pc.addEventListener('iceconnectionstatechange', onState);
@@ -1945,6 +2252,32 @@
         }, 200);
       }
 
+      function startHeartbeat(c) {
+        clearInterval(heartbeatTimer);
+        lastPongAt = Date.now();
+        heartbeatTimer = setInterval(() => {
+          if (conn !== c || isClosingPeer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+            return;
+          }
+          if (!isConnReady() || Date.now() - lastPongAt > STALE_TIMEOUT_MS) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+            connReady = false;
+            setConnState('waiting', 'Reconnecting...');
+            document.getElementById('roomSubText').textContent = 'Connection lost — retrying...';
+            scheduleAutoRetry(800);
+            return;
+          }
+          if (cryptoKey) {
+            encryptPayload({ t: 'ping' })
+              .then((pkt) => { if (conn === c) safeSendPacket(pkt); })
+              .catch(() => {});
+          }
+        }, HEARTBEAT_MS);
+      }
+
       function attachConnection(c, openLabel = 'Connected · Encrypted') {
         conn = c;
         connReady = false;
@@ -1955,8 +2288,11 @@
           if (conn !== c || didOpen) return;
           didOpen = true;
           connReady = true;
+          autoRetryAttempt = 0;
+          lastPongAt = Date.now();
           clearTimeout(signalTimer);
           clearTimeout(connectWatchTimer);
+          clearTimeout(retryTimer);
           clearInterval(icePollTimer);
           setConnState('online', openLabel);
           document.getElementById('roomSubText').textContent = 'Encrypted link active';
@@ -1967,6 +2303,10 @@
               .then((pkt) => { try { if (conn === c) c.send(pkt); } catch (err) {} })
               .catch(() => {});
           }
+          if (!sandboxFallbackMode) {
+            startHeartbeat(c);
+          }
+          flushPendingMessages();
         };
 
         watchIceState(c, () => didOpen);
@@ -1974,29 +2314,36 @@
         clearTimeout(connectWatchTimer);
         connectWatchTimer = setTimeout(() => {
           if (conn !== c || didOpen) return;
-          setConnState('waiting', 'Still waiting...');
-          document.getElementById('roomSubText').textContent = 'Taking long — check Wi-Fi or tap Retry';
-        }, 16000);
+          setConnState('waiting', 'Retrying link...');
+          document.getElementById('roomSubText').textContent = 'Still waiting — auto-retrying...';
+          scheduleAutoRetry();
+        }, 10000);
 
         c.on('open', handleOpen);
         if (c.open) handleOpen();
 
         c.on('close', () => {
-          if (conn === c) {
-            connReady = false;
-            clearTimeout(connectWatchTimer);
-            clearInterval(icePollTimer);
-            setConnState('waiting', activeShowCode && activeRoomCode ? `${activeRoomCode} · Disconnected` : 'Waiting...');
-            document.getElementById('roomSubText').textContent = 'Peer disconnected — tap Retry';
+          if (conn !== c) return;
+          connReady = false;
+          clearTimeout(connectWatchTimer);
+          clearInterval(icePollTimer);
+          clearInterval(heartbeatTimer);
+          setConnState('waiting', activeShowCode && activeRoomCode ? `${activeRoomCode} · Reconnecting` : 'Reconnecting...');
+          document.getElementById('roomSubText').textContent = 'Peer left — waiting to reconnect...';
+          if (!isClosingPeer && activeRoomCode && !(activeRoomRole === 'host' && peer && !peer.destroyed && peer.open)) {
+            scheduleAutoRetry();
           }
         });
 
         c.on('error', (err) => {
           if (conn !== c) return;
+          connReady = false;
           clearTimeout(connectWatchTimer);
-          setConnState('waiting', 'Connection error');
-          document.getElementById('roomSubText').textContent = 'Link error — tap Retry';
-          showToast(`Link error: ${(err && (err.type || err.message)) || 'retry'}`);
+          clearInterval(heartbeatTimer);
+          setConnState('waiting', 'Reconnecting...');
+          document.getElementById('roomSubText').textContent = 'Link error — auto-retrying...';
+          showToast(`Link error: ${(err && (err.type || err.message)) || 'retrying'}`);
+          scheduleAutoRetry();
         });
 
         c.on('data', (packet) => {
@@ -2021,6 +2368,7 @@
           activeRoomCode = normalized;
           activeRoomRole = 'host';
           activeShowCode = showCode;
+          saveSession(normalized, 'host', showCode);
           document.getElementById('pairControls').style.display = 'none';
           document.getElementById('roomActiveBox').style.display = 'flex';
           document.getElementById('roomCodeText').textContent = showCode ? normalized : '••••••';
@@ -2058,13 +2406,15 @@
           bindDisconnectReconnect(currentPeer);
 
           signalTimer = setTimeout(() => {
-            if (mySeq !== sessionSeq || peer !== currentPeer || currentPeer.open || connReady) return;
-            document.getElementById('roomSubText').textContent = 'Relay slow — tap Retry or wait';
-          }, 12000);
+            if (mySeq !== sessionSeq || peer !== currentPeer || currentPeer.open || isConnReady()) return;
+            document.getElementById('roomSubText').textContent = 'Relay slow — retrying...';
+            scheduleAutoRetry(2500);
+          }, 10000);
 
           currentPeer.on('open', () => {
             if (mySeq !== sessionSeq || peer !== currentPeer) return;
             clearTimeout(signalTimer);
+            autoRetryAttempt = 0;
             document.getElementById('roomSubText').textContent = showCode
               ? 'Ready — scan QR or enter code'
               : 'Ready — waiting for other device';
@@ -2073,10 +2423,11 @@
 
           currentPeer.on('connection', (c) => {
             if (mySeq !== sessionSeq || peer !== currentPeer) return;
-            if (conn && conn !== c && !connReady) {
-              try { conn.close(); } catch (err) {}
-            }
+            const prevConn = conn;
             attachConnection(c, 'Connected · Encrypted');
+            if (prevConn && prevConn !== c) {
+              try { prevConn.close(); } catch (err) {}
+            }
           });
 
           currentPeer.on('error', (err) => {
@@ -2085,29 +2436,23 @@
               activateLocalFallback(roomId, normalized, 'host', showCode);
               return;
             }
-            // Race condition: other device already claimed this room ID — join it instead
-            if (err && err.type === 'unavailable-id') {
-              if (attempt < 4 && !connReady) {
-                document.getElementById('roomSubText').textContent = 'Joining existing session...';
-                retryTimer = setTimeout(() => {
-                  if (mySeq === sessionSeq && !connReady) {
-                    joinRoomWithCode(normalized, showCode, attempt + 1);
-                  }
-                }, 350 + Math.floor(Math.random() * 450));
-                return;
-              }
-              setConnState('waiting', 'Room busy');
-              document.getElementById('roomSubText').textContent = 'Session busy — wait a moment or Retry';
+            // Other device already claimed this room ID — join it directly instead
+            if (err && err.type === 'unavailable-id' && !isConnReady()) {
+              document.getElementById('roomSubText').textContent = 'Joining existing session...';
+              scheduleAutoRetry(450 + Math.floor(Math.random() * 450), () => {
+                joinRoomWithCode(normalized, showCode, attempt + 1);
+              });
               return;
             }
             if (err && err.type === 'network') {
-              document.getElementById('roomSubText').textContent = 'Network issue — tap Retry';
-              setConnState('waiting', 'Network issue');
+              document.getElementById('roomSubText').textContent = 'Network issue — retrying...';
+              setConnState('waiting', 'Reconnecting...');
+              scheduleAutoRetry();
               return;
             }
-            setConnState('offline', `Error: ${err.type || 'connection'}`);
-            document.getElementById('roomSubText').textContent = 'Connection failed — tap Retry';
-            showToast(`Connection error: ${err.type || 'failed'}`);
+            setConnState('waiting', 'Retrying...');
+            document.getElementById('roomSubText').textContent = 'Connection error — retrying...';
+            scheduleAutoRetry();
           });
         } catch (err) {
           if (mySeq !== sessionSeq) return;
@@ -2116,14 +2461,15 @@
             const fallbackId = activeRoomId || await deriveRoomId(fallbackCode);
             activateLocalFallback(fallbackId, fallbackCode, 'host', showCode);
           } else {
-            setConnState('offline', 'Connection failed');
-            document.getElementById('roomSubText').textContent = 'Could not start — tap Retry';
-            showToast('Could not start room');
+            setConnState('waiting', 'Retrying...');
+            document.getElementById('roomSubText').textContent = 'Could not start — retrying...';
+            scheduleAutoRetry();
           }
         }
       }
 
       function hostRoom() {
+        autoRetryAttempt = 0;
         return hostRoomWithCode(generateCode(), true, true, 0);
       }
 
@@ -2136,6 +2482,7 @@
           activeRoomCode = code;
           activeRoomRole = 'join';
           activeShowCode = showCode;
+          saveSession(code, 'join', showCode);
           document.getElementById('joinInput').value = '';
           document.getElementById('pairControls').style.display = 'none';
           document.getElementById('roomActiveBox').style.display = 'flex';
@@ -2171,9 +2518,10 @@
           bindDisconnectReconnect(currentPeer);
 
           signalTimer = setTimeout(() => {
-            if (mySeq !== sessionSeq || peer !== currentPeer || currentPeer.open || connReady) return;
-            document.getElementById('roomSubText').textContent = 'Relay slow — tap Retry or wait';
-          }, 12000);
+            if (mySeq !== sessionSeq || peer !== currentPeer || currentPeer.open || isConnReady()) return;
+            document.getElementById('roomSubText').textContent = 'Relay slow — retrying...';
+            scheduleAutoRetry(2500);
+          }, 10000);
 
           currentPeer.on('open', () => {
             if (mySeq !== sessionSeq || peer !== currentPeer) return;
@@ -2189,9 +2537,9 @@
               if (isWebSocketBlockedError(err)) {
                 activateLocalFallback(roomId, code, 'join', showCode);
               } else {
-                setConnState('offline', 'Connection failed');
-                document.getElementById('roomSubText').textContent = 'Could not connect — tap Retry';
-                showToast('Could not connect to peer');
+                setConnState('waiting', 'Retrying...');
+                document.getElementById('roomSubText').textContent = 'Could not connect — retrying...';
+                scheduleAutoRetry();
               }
             }
           });
@@ -2202,34 +2550,31 @@
               activateLocalFallback(roomId, code, 'join', showCode);
               return;
             }
-            if (err && err.type === 'peer-unavailable' && !connReady) {
-              // Give a QR-paired host a brief chance to finish registering/reconnecting first
+            if (err && err.type === 'peer-unavailable' && !isConnReady()) {
               if (showCode && attempt < 2) {
                 document.getElementById('roomSubText').textContent = 'Looking for host...';
-                retryTimer = setTimeout(() => {
-                  if (mySeq === sessionSeq && !connReady) {
-                    joinRoomWithCode(code, showCode, attempt + 1);
-                  }
-                }, 2000);
+                scheduleAutoRetry(2000, () => {
+                  joinRoomWithCode(code, showCode, attempt + 1);
+                });
                 return;
               }
-              if (!didPromoteToHost && attempt < 4) {
+              if (!didPromoteToHost) {
                 didPromoteToHost = true;
-                hostRoomWithCode(code, showCode, false, attempt + 1);
+                hostRoomWithCode(code, showCode, showCode, attempt + 1);
                 return;
               }
-              setConnState('waiting', 'Peer not found');
-              document.getElementById('roomSubText').textContent = 'Other device not ready — tap Retry';
+              scheduleAutoRetry();
               return;
             }
             if (err && err.type === 'network') {
-              document.getElementById('roomSubText').textContent = 'Network issue — tap Retry';
-              setConnState('waiting', 'Network issue');
+              document.getElementById('roomSubText').textContent = 'Network issue — retrying...';
+              setConnState('waiting', 'Reconnecting...');
+              scheduleAutoRetry();
               return;
             }
-            setConnState('offline', `Error: ${err.type || 'connection'}`);
-            document.getElementById('roomSubText').textContent = 'Could not connect — tap Retry';
-            showToast(`Could not connect (${err.type || 'failed'})`);
+            setConnState('waiting', 'Retrying...');
+            document.getElementById('roomSubText').textContent = 'Could not connect — retrying...';
+            scheduleAutoRetry();
           });
         } catch (err) {
           if (mySeq !== sessionSeq) return;
@@ -2237,14 +2582,15 @@
             const fallbackId = roomId || activeRoomId || await deriveRoomId(code);
             activateLocalFallback(fallbackId, code, 'join', showCode);
           } else {
-            setConnState('offline', 'Connection failed');
-            document.getElementById('roomSubText').textContent = 'Could not connect — tap Retry';
-            showToast('Could not connect');
+            setConnState('waiting', 'Retrying...');
+            document.getElementById('roomSubText').textContent = 'Could not connect — retrying...';
+            scheduleAutoRetry();
           }
         }
       }
 
       function joinRoom(optionalCode) {
+        autoRetryAttempt = 0;
         const isFromQr = typeof optionalCode === 'string';
         const raw = isFromQr ? optionalCode : document.getElementById('joinInput').value;
         const code = raw.trim().toUpperCase();
@@ -2255,8 +2601,9 @@
         return joinRoomWithCode(code, isFromQr, 0);
       }
 
-      function retryConnection() {
+      function retryConnection(isAuto = false) {
         if (!activeRoomCode) return;
+        if (!isAuto) autoRetryAttempt = 0;
         if (activeRoomRole === 'host' && activeShowCode) {
           hostRoomWithCode(activeRoomCode, true, true, 0);
         } else {
@@ -2266,13 +2613,15 @@
 
       document.getElementById('hostBtn').addEventListener('click', hostRoom);
       document.getElementById('joinBtn').addEventListener('click', () => joinRoom());
-      document.getElementById('retryBtn').addEventListener('click', retryConnection);
+      document.getElementById('retryBtn').addEventListener('click', () => retryConnection(false));
       document.getElementById('joinInput').addEventListener('keydown', (e) => {
         if (e.key === 'Enter') joinRoom();
       });
 
       document.getElementById('disconnectBtn').addEventListener('click', () => {
         sessionSeq += 1;
+        clearSavedSession();
+        pendingMessages.length = 0;
         cleanupPeer();
         clearTimeout(transferResetTimer);
         transferActive = false;
@@ -2280,6 +2629,7 @@
         activeRoomCode = '';
         activeRoomId = '';
         activeShowCode = true;
+        autoRetryAttempt = 0;
         cryptoKey = null;
         document.getElementById('joinInput').value = '';
         progressBar.style.display = 'none';
@@ -2291,23 +2641,34 @@
       });
 
       document.getElementById('roomCodeText').addEventListener('click', () => {
+        if (!activeShowCode) return;
         const code = activeRoomCode || document.getElementById('roomCodeText').textContent;
         if (code && code !== '------' && code !== '••••••') {
           copyText(code, 'Code copied');
         }
       });
 
-      // Auto-connect if opened via QR link (?code=CODE), safe even if DOMContentLoaded already fired
+      // Auto-connect from QR link (?code=CODE) or seamlessly resume the last paired session
       function checkAutoConnectFromUrl() {
         try {
           const params = new URLSearchParams(window.location.search);
           const autoCode = params.get('code');
           if (autoCode && autoCode.trim().length >= 4) {
-            drawer.classList.remove('hidden');
+            openDrawer(false);
             showToast('Connecting...');
             joinRoom(autoCode);
+            return;
           }
         } catch (err) {}
+
+        const saved = loadSavedSession();
+        if (saved) {
+          if (saved.role === 'host' && saved.showCode) {
+            hostRoomWithCode(saved.code, true, true, 0);
+          } else {
+            joinRoomWithCode(saved.code, saved.showCode, 0);
+          }
+        }
       }
       if (document.readyState === 'loading') {
         window.addEventListener('DOMContentLoaded', checkAutoConnectFromUrl);
@@ -2315,36 +2676,69 @@
         checkAutoConnectFromUrl();
       }
 
-      // Encrypted messaging
+      // Encrypted messaging with delivery confirmations and reconnect queue
       async function sendMsg() {
         const input = document.getElementById('chatInput');
         const text = input.value.trim();
         if (!text) return;
-        if (!isConnReady() || !cryptoKey) {
+        if (!activeRoomCode || !cryptoKey) {
           showToast('Connect two devices first');
           return;
         }
+        const msgId = `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        input.value = '';
+
+        if (!isConnReady()) {
+          pendingMessages.push({ id: msgId, text });
+          addChatMessage({ dir: 'out', text, status: 'Queued…', msgId });
+          showToast('Queued — sends once reconnected');
+          wakeReconnect();
+          return;
+        }
+
+        addChatMessage({ dir: 'out', text, status: 'Sending…', msgId });
         try {
-          const packet = await encryptPayload({ t: 'msg', text });
-          conn.send(packet);
-          input.value = '';
-          addChatMessage({ dir: 'out', text });
+          const packet = await encryptPayload({ t: 'msg', id: msgId, text });
+          if (!safeSendPacket(packet)) {
+            pendingMessages.push({ id: msgId, text });
+            setMsgStatus(msgId, 'Queued…');
+            showToast('Queued — reconnecting...');
+            wakeReconnect();
+            return;
+          }
+          setMsgStatus(msgId, 'Sent ✓');
           saveToVault({ kind: 'msg', dir: 'out', text });
+          spawnDeckParcel('Note', 'out');
         } catch (err) {
+          setMsgStatus(msgId, 'Failed');
           showToast('Could not send note');
         }
       }
 
       document.getElementById('sendMsgBtn').addEventListener('click', sendMsg);
       document.getElementById('chatInput').addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') sendMsg();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          sendMsg();
+        }
       });
+
+      // Backpressure helper so large files do not overflow WebRTC buffers and stall messages
+      async function waitForBufferDrain(activeConn) {
+        const dc = getDataChannel(activeConn);
+        if (!dc) return;
+        let waited = 0;
+        while (dc.readyState === 'open' && dc.bufferedAmount > 256 * 1024 && waited < 40) {
+          await new Promise((r) => setTimeout(r, 25));
+          waited += 1;
+        }
+      }
 
       // Multi-file chunked encrypted cargo drop
       async function sendFiles(fileList) {
         if (!fileList || !fileList.length) return;
         if (!isConnReady() || !cryptoKey) {
-          showToast('Connect two devices to send files');
+          showToast('Wait for connection to send files');
           return;
         }
         for (const file of Array.from(fileList)) {
@@ -2367,9 +2761,10 @@
             size: file.size,
             totalChunks
           });
-          conn.send(metaPacket);
+          if (!safeSendPacket(metaPacket)) throw new Error('Link lost');
 
           for (let idx = 0; idx < totalChunks; idx++) {
+            await waitForBufferDrain(conn);
             const start = idx * CHUNK_SIZE;
             const end = Math.min(file.size, start + CHUNK_SIZE);
             const buf = await file.slice(start, end).arrayBuffer();
@@ -2379,7 +2774,7 @@
               idx,
               data: bytesToBase64(new Uint8Array(buf))
             });
-            conn.send(chunkPacket);
+            if (!safeSendPacket(chunkPacket)) throw new Error('Link lost');
             const ratio = file.size > 0 ? end / file.size : 1;
             const elapsed = Math.max(0.05, (performance.now() - startTs) / 1000);
             const rate = formatBytes(end / elapsed) + '/s';
@@ -2390,11 +2785,12 @@
           }
 
           const donePacket = await encryptPayload({ t: 'file-done', id });
-          conn.send(donePacket);
+          if (!safeSendPacket(donePacket)) throw new Error('Link lost');
 
           addChatMessage({ dir: 'out', fileBlob: file, fileName: file.name, fileSize: file.size });
           saveToVault({ kind: 'file', dir: 'out', name: file.name, size: file.size, blob: file });
-          setTransferProgress(1, `Delivered: ${file.name}`, false);
+          setTransferProgress(1, `Delivered: ${file.name}`, true);
+          spawnDeckParcel(file.name, 'out');
           playChime();
         } catch (err) {
           setTransferProgress(0, 'Transfer failed', false);
@@ -2587,62 +2983,114 @@
       }
 
       function drawIslands(horizonY, headingRad) {
-        const islandColor = mixRgb([14, 24, 42], [68, 96, 114], dayFactor);
-        const ridgeColor = mixRgb([10, 18, 32], [52, 78, 96], dayFactor);
-        const travelBoost = transferActive ? 1.85 : 1.0;
+        const approachBoost = transferActive ? 0.35 : 0;
+        const driftOffset = travelDistance * 0.012;
 
         for (let i = 0; i < islands.length; i++) {
           const isl = islands[i];
-          // Approach cycle driven by forward ship motion
-          const cycle = ((travelDistance * 0.014 * travelBoost + isl.phase) % 1.0);
-          const closeness = 0.52 + cycle * 0.95;
-          const rel = normalizeAngle(isl.angle - headingRad + Math.sin(cycle * Math.PI * 2) * 0.14);
-          if (Math.abs(rel) > 1.45) continue;
+          const passing = (isl.angle + driftOffset * (0.65 / isl.dist)) % (Math.PI * 2);
+          const rel = normalizeAngle(passing - headingRad);
+          if (Math.abs(rel) > 1.5) continue;
 
-          const ix = vw * 0.5 + (rel / 1.05) * (vw * 0.66);
-          const w = vw * isl.width * closeness;
-          const h = vh * isl.height * closeness;
+          const depthPulse = 0.85 + 0.25 * Math.sin(driftOffset * 0.9 + isl.phase) + approachBoost;
+          const ix = vw * 0.5 + (rel / 1.15) * (vw * 0.66);
+          const iw = vw * isl.width * (depthPulse / isl.dist);
+          const ih = vh * isl.height * (depthPulse / isl.dist);
 
-          ctx.fillStyle = islandColor;
+          const silCol = mixRgb(
+            mixRgbArr([14, 24, 44], [64, 102, 134], dayFactor),
+            mixRgbArr([26, 40, 68], [134, 174, 206], dayFactor),
+            clamp((isl.dist - 0.8) / 0.8, 0, 1)
+          );
+
+          ctx.save();
+          ctx.fillStyle = silCol;
           ctx.beginPath();
-          ctx.moveTo(ix - w * 0.5, horizonY + 2);
-          ctx.quadraticCurveTo(ix - w * 0.25, horizonY - h * 0.9, ix, horizonY - h);
-          ctx.quadraticCurveTo(ix + w * 0.28, horizonY - h * 0.72, ix + w * 0.5, horizonY + 2);
-          ctx.closePath();
-          ctx.fill();
-
-          ctx.fillStyle = ridgeColor;
-          ctx.beginPath();
-          ctx.moveTo(ix - w * 0.18, horizonY + 2);
-          ctx.quadraticCurveTo(ix + w * 0.08, horizonY - h * 0.62, ix + w * 0.35, horizonY + 2);
+          ctx.moveTo(ix - iw * 0.55, horizonY + 4);
+          ctx.quadraticCurveTo(ix - iw * 0.28, horizonY - ih * 0.95, ix - iw * 0.04, horizonY - ih * 0.72);
+          ctx.quadraticCurveTo(ix + iw * 0.16, horizonY - ih * 1.18, ix + iw * 0.36, horizonY - ih * 0.5);
+          ctx.quadraticCurveTo(ix + iw * 0.48, horizonY - ih * 0.2, ix + iw * 0.55, horizonY + 4);
           ctx.closePath();
           ctx.fill();
 
           if (isl.hasLighthouse) {
-            const lx = ix + w * 0.08;
-            const ly = horizonY - h * 0.78;
-            const lh = 14 * closeness;
-            ctx.fillStyle = dayFactor > 0.5 ? '#f8fafc' : '#94a3b8';
-            ctx.fillRect(lx - 2 * closeness, ly - lh, 4 * closeness, lh);
-            ctx.fillStyle = '#ef4444';
-            ctx.fillRect(lx - 2.3 * closeness, ly - lh * 1.16, 4.6 * closeness, lh * 0.2);
+            const lx = ix + iw * 0.14;
+            const ly = horizonY - ih * 0.86;
+            const towerH = Math.max(10, ih * 0.46);
+            ctx.fillStyle = dayFactor > 0.5 ? '#f1f5f9' : '#94a3b8';
+            ctx.beginPath();
+            ctx.moveTo(lx - 3.2, ly + 4);
+            ctx.lineTo(lx - 1.8, ly - towerH);
+            ctx.lineTo(lx + 1.8, ly - towerH);
+            ctx.lineTo(lx + 3.2, ly + 4);
+            ctx.closePath();
+            ctx.fill();
 
-            // Rotating warm lighthouse beam at night or dusk
-            if (dayFactor < 0.72) {
-              const beamPulse = Math.max(0, Math.sin(simTime * 1.8 + i * 2.1));
-              const beamAlpha = (0.72 - dayFactor) * 0.65 * (0.3 + beamPulse * 0.7);
-              const bx = lx;
-              const by = ly - lh * 1.1;
-              const beamLen = 95 * closeness * (0.5 + beamPulse * 0.8);
-              const bGrad = ctx.createRadialGradient(bx, by, 1, bx, by, beamLen);
-              bGrad.addColorStop(0, `rgba(254, 240, 138, ${beamAlpha})`);
-              bGrad.addColorStop(1, 'rgba(254, 240, 138, 0)');
-              ctx.fillStyle = bGrad;
-              ctx.beginPath();
-              ctx.arc(bx, by, beamLen, 0, Math.PI * 2);
-              ctx.fill();
-            }
+            const lanternAlpha = clamp((0.85 - dayFactor) * 1.15, 0.18, 0.95);
+            const pulse = 0.5 + 0.5 * Math.sin(simTime * 2.1 + isl.phase);
+            const beamRadius = Math.max(14, iw * 0.22 * (0.45 + pulse * 0.55));
+            const beaconGrad = ctx.createRadialGradient(lx, ly - towerH, 1, lx, ly - towerH, beamRadius);
+            beaconGrad.addColorStop(0, `rgba(254, 240, 138, ${lanternAlpha * (0.65 + pulse * 0.35)})`);
+            beaconGrad.addColorStop(1, 'rgba(254, 240, 138, 0)');
+            ctx.fillStyle = beaconGrad;
+            ctx.beginPath();
+            ctx.arc(lx, ly - towerH, beamRadius, 0, Math.PI * 2);
+            ctx.fill();
           }
+
+          ctx.restore();
+        }
+      }
+
+      function fillRoundedRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w * 0.5, h * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawDeckParcels(cx, bowTipY, dt) {
+        for (let i = deckParcels.length - 1; i >= 0; i--) {
+          const p = deckParcels[i];
+          p.age += dt;
+          if (p.age >= p.maxAge) {
+            deckParcels.splice(i, 1);
+            continue;
+          }
+          const t = p.age / p.maxAge;
+          const fade = t < 0.14 ? t / 0.14 : (t > 0.78 ? (1 - t) / 0.22 : 1);
+          const travel = Math.sin(Math.min(1, t * 1.15) * Math.PI * 0.5);
+          const px = cx + p.side * (lerp(130, 82, travel) + (i % 2) * 14);
+          const py = p.dir === 'out'
+            ? bowTipY + lerp(118, 22, t)
+            : bowTipY + lerp(14, 92, travel) + Math.sin(simTime * 3.1 + p.seed) * 4;
+          const w = 132;
+          const h = 34;
+
+          ctx.save();
+          ctx.globalAlpha = clamp(fade, 0, 1);
+          ctx.fillStyle = dayFactor > 0.5 ? 'rgba(255, 250, 238, 0.92)' : 'rgba(15, 23, 42, 0.84)';
+          ctx.strokeStyle = p.dir === 'out' ? 'rgba(56, 189, 248, 0.75)' : 'rgba(52, 211, 153, 0.8)';
+          ctx.lineWidth = 1.6;
+          fillRoundedRectPath(px - w * 0.5, py - h * 0.5, w, h, 10);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = dayFactor > 0.5 ? '#0f172a' : '#f8fafc';
+          ctx.font = '600 11px Inter, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const icon = p.dir === 'out' ? '📤 ' : '📩 ';
+          ctx.fillText(icon + p.label, px, py + 0.5);
+          ctx.restore();
         }
       }
 
@@ -2907,6 +3355,9 @@
             ctx.restore();
           }
         }
+
+        // Floating wax-sealed dispatch parcels gliding onto deck for messages and cargo
+        drawDeckParcels(cx, bowTipY, dt);
 
         // Foreground interactive curved wooden helm wheel
         drawHelmWheel();
