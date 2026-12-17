@@ -1527,7 +1527,8 @@
         const name = String(err.name || '');
         const msg = String(err.message || err || '');
         if (/securityerror/i.test(name) && /websocket|insecure|blocked|construct/i.test(msg)) return true;
-        if (/websocket/i.test(msg) && /blocked|security|sandbox|not allowed|failed to construct|disallowed/i.test(msg)) return true;
+        // Avoid matching Chromium's normal zero-arg TypeError ("Failed to construct 'WebSocket': 1 argument required")
+        if (/websocket/i.test(msg) && /blocked|security|sandbox|not allowed|disallowed/i.test(msg)) return true;
         if (/operation is insecure/i.test(msg)) return true;
         return false;
       }
@@ -1578,7 +1579,7 @@
       });
 
       function createEventedConn(sendFn, closeFn) {
-        const handlers = { open: [], data: [], close: [] };
+        const handlers = { open: [], data: [], close: [], error: [] };
         const obj = {
           open: false,
           on(evt, fn) {
@@ -1626,12 +1627,12 @@
         ch.onmessage = (e) => {
           const msg = e.data;
           if (!msg) return;
-          if (msg.__sys === 'hello') {
+          if (msg.__sys === 'hello' || msg.__sys === 'host-ready') {
             if (!c.open) c.emit('open');
             try { ch.postMessage({ __sys: 'ack' }); } catch (err) {}
             return;
           }
-          if (msg.__sys === 'host-ready' || msg.__sys === 'ack') {
+          if (msg.__sys === 'ack') {
             if (!c.open) c.emit('open');
             return;
           }
@@ -1821,12 +1822,16 @@
         conn = c;
         decryptQueue = Promise.resolve();
 
-        c.on('open', () => {
+        const handleOpen = () => {
+          if (conn !== c) return;
           setConnState('online', openLabel);
           document.getElementById('roomSubText').textContent = 'Encrypted link active';
           playChime();
           showToast('Devices paired');
-        });
+        };
+
+        c.on('open', handleOpen);
+        if (c.open) handleOpen();
 
         c.on('close', () => {
           if (conn === c) {
@@ -1835,8 +1840,14 @@
           }
         });
 
+        c.on('error', (err) => {
+          if (conn !== c) return;
+          setConnState('waiting', 'Connection error');
+          showToast(`Link error: ${(err && (err.type || err.message)) || 'retry'}`);
+        });
+
         c.on('data', (packet) => {
-          if (!packet || !packet.iv || !packet.ct) return;
+          if (conn !== c || !packet || !packet.iv || !packet.ct) return;
           decryptQueue = decryptQueue.then(async () => {
             try {
               const payload = await decryptPayload(packet);
