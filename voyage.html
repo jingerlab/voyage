@@ -1,0 +1,2820 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Voyage</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <!-- PeerJS for direct WebRTC P2P data channels -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <!-- QRCode.js for instant laptop-to-phone pairing -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+
+  <style>
+    :root {
+      --glass-bg: rgba(15, 23, 42, 0.56);
+      --glass-border: rgba(255, 255, 255, 0.16);
+      --glass-hover: rgba(255, 255, 255, 0.12);
+      --text-main: #f8fafc;
+      --text-muted: rgba(226, 232, 240, 0.72);
+      --accent: #38bdf8;
+      --accent-strong: #0284c7;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --input-bg: rgba(15, 23, 42, 0.52);
+      --bubble-in: rgba(30, 41, 59, 0.78);
+      --bubble-out: rgba(2, 132, 199, 0.72);
+    }
+
+    body.light-theme {
+      --glass-bg: rgba(248, 250, 252, 0.68);
+      --glass-border: rgba(15, 23, 42, 0.14);
+      --glass-hover: rgba(15, 23, 42, 0.08);
+      --text-main: #0f172a;
+      --text-muted: rgba(30, 41, 59, 0.72);
+      --accent: #0284c7;
+      --accent-strong: #0369a1;
+      --ok: #059669;
+      --warn: #d97706;
+      --danger: #dc2626;
+      --input-bg: rgba(255, 255, 255, 0.72);
+      --bubble-in: rgba(255, 255, 255, 0.85);
+      --bubble-out: rgba(2, 132, 199, 0.86);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      color: var(--text-main);
+      background: #0f172a;
+      user-select: none;
+    }
+
+    /* Full-bleed ocean and curved deck canvas */
+    #oceanCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: grab;
+    }
+
+    #oceanCanvas.dragging {
+      cursor: grabbing;
+    }
+
+    /* Top floating HUD bar */
+    .top-bar {
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      right: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+      z-index: 30;
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      pointer-events: auto;
+    }
+
+    .pill {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 14px;
+      border-radius: 999px;
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      color: var(--text-main);
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+      transition: transform 0.16s ease, background 0.2s ease, border-color 0.2s ease;
+    }
+
+    .pill:hover {
+      background: var(--glass-hover);
+      transform: translateY(-1px);
+    }
+
+    .pill:active {
+      transform: scale(0.96);
+    }
+
+    .pill.icon-pill {
+      padding: 9px 12px;
+      min-width: 40px;
+      justify-content: center;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+      transition: background 0.25s ease, box-shadow 0.25s ease;
+    }
+
+    .status-dot.waiting {
+      background: var(--warn);
+      box-shadow: 0 0 10px var(--warn);
+      animation: pulseDot 1.6s ease-in-out infinite;
+    }
+
+    .status-dot.online {
+      background: var(--ok);
+      box-shadow: 0 0 10px var(--ok);
+    }
+
+    .status-dot.offline {
+      background: var(--text-muted);
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.82); }
+    }
+
+    /* Compact heading and speed readout + D-pad arrows */
+    .nav-cluster {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 10px;
+      z-index: 25;
+      pointer-events: none;
+    }
+
+    .telemetry {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      font-variant-numeric: tabular-nums;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+    }
+
+    .dpad {
+      pointer-events: auto;
+      display: grid;
+      grid-template-columns: repeat(3, 44px);
+      grid-template-rows: repeat(2, 44px);
+      gap: 6px;
+    }
+
+    .dpad-btn {
+      width: 44px;
+      height: 44px;
+      border-radius: 14px;
+      border: 1px solid var(--glass-border);
+      background: var(--glass-bg);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      color: var(--text-main);
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+      transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
+      touch-action: none;
+    }
+
+    .dpad-btn:hover {
+      background: var(--glass-hover);
+    }
+
+    .dpad-btn.active, .dpad-btn:active {
+      transform: scale(0.92);
+      background: var(--accent);
+      color: #ffffff;
+      border-color: transparent;
+    }
+
+    .dpad-up { grid-column: 2; grid-row: 1; }
+    .dpad-left { grid-column: 1; grid-row: 2; }
+    .dpad-down { grid-column: 2; grid-row: 2; }
+    .dpad-right { grid-column: 3; grid-row: 2; }
+
+    /* Collapsible glass drawer */
+    .drawer {
+      position: fixed;
+      top: 66px;
+      right: 14px;
+      bottom: 14px;
+      width: min(370px, calc(100vw - 28px));
+      border-radius: 22px;
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.34);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+      z-index: 40;
+      transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+      user-select: text;
+    }
+
+    .drawer.hidden {
+      transform: translateX(calc(100% + 28px));
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .drawer::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    .drawer::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.35);
+      border-radius: 999px;
+    }
+
+    .section-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .seg-group {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+
+    .btn-primary {
+      appearance: none;
+      border: none;
+      border-radius: 12px;
+      padding: 10px 14px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-strong));
+      color: #ffffff;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: 0 6px 18px rgba(2, 132, 199, 0.28);
+      transition: transform 0.14s ease, filter 0.18s ease;
+    }
+
+    .btn-primary:hover {
+      filter: brightness(1.08);
+      transform: translateY(-1px);
+    }
+
+    .btn-primary:active {
+      transform: scale(0.97);
+    }
+
+    .ctrl-btn {
+      appearance: none;
+      border: 1px solid var(--glass-border);
+      background: var(--input-bg);
+      color: var(--text-main);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
+    }
+
+    .ctrl-btn:hover {
+      background: var(--glass-hover);
+    }
+
+    .ctrl-btn.active {
+      background: var(--accent);
+      border-color: transparent;
+      color: #ffffff;
+    }
+
+    .ctrl-btn:active {
+      transform: scale(0.96);
+    }
+
+    .input-box {
+      width: 100%;
+      min-width: 0;
+      border-radius: 12px;
+      border: 1px solid var(--glass-border);
+      background: var(--input-bg);
+      color: var(--text-main);
+      font-family: inherit;
+      font-size: 13px;
+      padding: 9px 12px;
+      outline: none;
+      transition: border-color 0.18s ease, box-shadow 0.18s ease;
+    }
+
+    .input-box::placeholder {
+      color: var(--text-muted);
+    }
+
+    .input-box:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2);
+    }
+
+    .code-display {
+      text-align: center;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 0.22em;
+      padding: 12px 10px;
+      border-radius: 14px;
+      background: var(--input-bg);
+      border: 1px dashed var(--glass-border);
+      cursor: pointer;
+      font-variant-numeric: tabular-nums;
+      transition: border-color 0.18s ease, background 0.18s ease;
+    }
+
+    .code-display:hover {
+      border-color: var(--accent);
+    }
+
+    .qr-wrapper {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      padding: 12px;
+      border-radius: 14px;
+      background: #ffffff;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+    }
+
+    .qr-wrapper.show {
+      display: flex;
+    }
+
+    .qr-caption {
+      font-size: 11px;
+      font-weight: 600;
+      color: #334155;
+      text-align: center;
+    }
+
+    .divider {
+      height: 1px;
+      background: var(--glass-border);
+      width: 100%;
+      flex-shrink: 0;
+    }
+
+    .muted {
+      color: var(--text-muted);
+    }
+
+    /* Chat and Cargo Drop */
+    .chat-box {
+      min-height: 115px;
+      max-height: 185px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      border-radius: 14px;
+      background: var(--input-bg);
+      border: 1px solid var(--glass-border);
+    }
+
+    .msg {
+      max-width: 88%;
+      padding: 8px 11px;
+      border-radius: 12px;
+      font-size: 12.5px;
+      line-height: 1.42;
+      word-break: break-word;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .msg.in {
+      align-self: flex-start;
+      background: var(--bubble-in);
+      border: 1px solid var(--glass-border);
+    }
+
+    .msg.out {
+      align-self: flex-end;
+      background: var(--bubble-out);
+      color: #ffffff;
+    }
+
+    .msg-meta {
+      font-size: 10px;
+      opacity: 0.72;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .msg-action {
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: inherit;
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 600;
+      text-decoration: underline;
+      cursor: pointer;
+    }
+
+    .drop-zone {
+      border: 1.5px dashed var(--glass-border);
+      border-radius: 14px;
+      padding: 13px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+    }
+
+    .drop-zone:hover, .drop-zone.dragover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.1);
+      color: var(--text-main);
+    }
+
+    .progress-bar {
+      display: none;
+      height: 7px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--input-bg);
+      border: 1px solid var(--glass-border);
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--ok));
+      transition: width 0.12s linear;
+    }
+
+    .progress-text {
+      display: none;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* IndexedDB Vault list */
+    .vault-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 140px;
+      overflow-y: auto;
+    }
+
+    .vault-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--input-bg);
+      border: 1px solid var(--glass-border);
+      font-size: 11.5px;
+    }
+
+    .vault-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .volume-slider {
+      flex: 1;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    /* Toast feedback */
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      transform: translateX(-50%) translateY(18px);
+      padding: 9px 16px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.88);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(12px);
+      font-size: 12px;
+      font-weight: 600;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 60;
+      transition: opacity 0.2s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      white-space: nowrap;
+      max-width: calc(100vw - 32px);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    @media (max-width: 560px) {
+      .top-bar {
+        top: 10px;
+        left: 10px;
+        right: 10px;
+      }
+      .pill {
+        padding: 8px 11px;
+        font-size: 11.5px;
+      }
+      .nav-cluster {
+        left: 10px;
+        bottom: 12px;
+      }
+      .dpad {
+        grid-template-columns: repeat(3, 40px);
+        grid-template-rows: repeat(2, 40px);
+        gap: 5px;
+      }
+      .dpad-btn {
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        font-size: 14px;
+      }
+      .drawer {
+        top: 58px;
+        right: 10px;
+        bottom: 10px;
+        width: calc(100vw - 20px);
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Main full-screen ocean & curved ship bridge canvas -->
+  <canvas id="oceanCanvas"></canvas>
+
+  <!-- Minimal floating HUD -->
+  <div class="top-bar">
+    <div class="pill" id="statusPill" title="Open Menu (H / Esc)">
+      <span class="status-dot offline" id="statusDot"></span>
+      <span id="statusText">Voyage · Local Deck</span>
+    </div>
+
+    <div class="top-actions">
+      <button class="pill icon-pill" id="themeBtn" title="Toggle Day / Night">🌙</button>
+      <button class="pill icon-pill" id="soundBtn" title="Toggle Ocean Audio">🔊</button>
+      <button class="pill icon-pill" id="hornBtn" title="Ship Foghorn (Space)">📯</button>
+      <button class="pill" id="menuToggleBtn" title="Toggle Drawer (H / Esc)">☰ Menu</button>
+    </div>
+  </div>
+
+  <!-- On-screen helm & throttle arrow controls + live heading/speed -->
+  <div class="nav-cluster">
+    <div class="telemetry">
+      <span id="hdgReadout">HDG 000°</span>
+      <span class="muted">·</span>
+      <span id="spdReadout">6.0 kn</span>
+    </div>
+    <div class="dpad" aria-label="Ship Helm and Throttle Controls">
+      <button class="dpad-btn dpad-up" data-dir="up" title="Throttle Up (Arrow Up)">▲</button>
+      <button class="dpad-btn dpad-left" data-dir="left" title="Steer Left (Arrow Left)">◄</button>
+      <button class="dpad-btn dpad-down" data-dir="down" title="Throttle Down (Arrow Down)">▼</button>
+      <button class="dpad-btn dpad-right" data-dir="right" title="Steer Right (Arrow Right)">►</button>
+    </div>
+  </div>
+
+  <!-- Collapsible Glass Drawer -->
+  <aside class="drawer hidden" id="drawer">
+    <!-- P2P Connection -->
+    <div>
+      <div class="section-label">
+        <span>Connection</span>
+        <span id="encLabel" style="font-size:10px;font-weight:600;color:var(--ok);display:none;">🔒 AES-256-GCM</span>
+      </div>
+      <div id="pairControls" style="display:flex;flex-direction:column;gap:8px;">
+        <button class="btn-primary" id="hostBtn">Generate Code</button>
+        <div class="row">
+          <input type="password" class="input-box" id="joinInput" placeholder="Enter Code" maxlength="64" autocomplete="off" style="letter-spacing:0.1em;" />
+          <button class="btn-primary" id="joinBtn">Connect</button>
+        </div>
+      </div>
+
+      <div id="roomActiveBox" style="display:none;flex-direction:column;gap:8px;">
+        <div class="code-display" id="roomCodeText" title="Click to copy code">------</div>
+        <div class="qr-wrapper" id="qrWrapper">
+          <div id="qrCode"></div>
+          <div class="qr-caption">Scan from phone to auto-connect</div>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <span class="muted" style="font-size:11px;" id="roomSubText">Click code to copy</span>
+          <button class="ctrl-btn" id="disconnectBtn">Disconnect</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Atmosphere, Sea & Sound -->
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      <div>
+        <div class="section-label"><span>Atmosphere</span></div>
+        <div class="seg-group">
+          <button class="ctrl-btn active" data-ambience="auto">Auto</button>
+          <button class="ctrl-btn" data-ambience="light">☀️ Light</button>
+          <button class="ctrl-btn" data-ambience="dark">🌙 Dark</button>
+        </div>
+      </div>
+      <div>
+        <div class="section-label"><span>Sea State</span></div>
+        <div class="seg-group">
+          <button class="ctrl-btn active" data-sea="auto">Auto</button>
+          <button class="ctrl-btn" data-sea="calm">Calm</button>
+          <button class="ctrl-btn" data-sea="rough">Rough</button>
+        </div>
+      </div>
+      <div>
+        <div class="section-label">
+          <span>Audio</span>
+          <span id="audioStatus" style="font-size:10px;font-weight:600;">On</span>
+        </div>
+        <div class="row">
+          <button class="ctrl-btn" id="drawerSoundBtn">Mute</button>
+          <input type="range" class="volume-slider" id="volumeSlider" min="0" max="1" step="0.02" value="0.65" />
+          <button class="ctrl-btn" id="drawerHornBtn">Horn</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Encrypted Chat & Cargo Drop -->
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <div class="section-label"><span>Cargo &amp; Messages</span></div>
+      <div class="chat-box" id="chatBox">
+        <div class="muted" style="font-size:11.5px;text-align:center;margin:auto;">
+          Connect two devices to exchange encrypted notes, links, and files.
+        </div>
+      </div>
+      <div class="row">
+        <input type="text" class="input-box" id="chatInput" placeholder="Write a note or paste a link..." autocomplete="off" />
+        <button class="btn-primary" id="sendMsgBtn">Send</button>
+      </div>
+      <div class="drop-zone" id="dropZone">
+        Drop files here or click to load cargo
+        <input type="file" id="fileInput" multiple hidden />
+      </div>
+      <div class="progress-bar" id="progressBar"><div class="progress-fill" id="progressFill"></div></div>
+      <div class="progress-text" id="progressText"></div>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Persistent Vault (IndexedDB) -->
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <div class="section-label">
+        <span>Local Vault</span>
+        <button class="ctrl-btn" id="clearVaultBtn" style="padding:4px 8px;font-size:10.5px;">Clear</button>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="autoDownloadToggle" />
+        <span>Auto-save incoming files to Downloads</span>
+      </label>
+      <div class="vault-list" id="vaultList">
+        <div class="muted" style="font-size:11px;text-align:center;padding:6px 0;">No saved items yet.</div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Floating toast notification -->
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      // ============================================================
+      // 1. DOM REFERENCES & TOAST / CLIPBOARD HELPERS
+      // ============================================================
+      const canvas = document.getElementById('oceanCanvas');
+      const ctx = canvas.getContext('2d');
+      const drawer = document.getElementById('drawer');
+      const toastEl = document.getElementById('toast');
+      const hdgReadout = document.getElementById('hdgReadout');
+      const spdReadout = document.getElementById('spdReadout');
+
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+      }
+
+      // Reliable iFrame-safe clipboard copy helper
+      function copyText(text, label = 'Copied') {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          ta.style.top = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          showToast(label);
+        } catch (err) {
+          showToast('Copy failed');
+        }
+      }
+
+      function generateCode() {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        const buf = new Uint8Array(6);
+        crypto.getRandomValues(buf);
+        let out = '';
+        for (let i = 0; i < buf.length; i++) {
+          out += chars[buf[i] % chars.length];
+        }
+        return out;
+      }
+
+      function formatBytes(bytes) {
+        if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+        return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+      }
+
+      function clamp(val, min, max) {
+        return Math.max(min, Math.min(max, val));
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      // ============================================================
+      // 2. CANVAS SIZING, STATE & SMOOTH NAVIGATION
+      // ============================================================
+      let vw = window.innerWidth;
+      let vh = window.innerHeight;
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      function resizeCanvas() {
+        vw = window.innerWidth;
+        vh = window.innerHeight;
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.max(1, Math.floor(vw * dpr));
+        canvas.height = Math.max(1, Math.floor(vh * dpr));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      resizeCanvas();
+      window.addEventListener('resize', resizeCanvas);
+
+      // Visual & simulation state
+      let ambienceMode = 'auto'; // 'auto' | 'light' | 'dark'
+      let seaMode = 'auto';      // 'auto' | 'calm' | 'rough'
+      let dayFactor = 0.25;      // 0 = starry night, 1 = bright sunny day
+      let seaIntensity = 0.35;   // 0 = calm, 1 = rough swells
+      let simTime = 0;
+      let lastFrame = performance.now();
+
+      // Helm, heading & throttle state
+      let wheelAngle = 0;        // Visual wheel rotation in radians
+      let wheelTarget = 0;       // Target angle from drag or arrow release
+      let heading = 0;           // Compass degrees (0-360, continuous)
+      let throttle = 0.38;       // -0.25 .. 1.0
+      let shipSpeed = 6.0;       // Knots (smoothed)
+      let travelDistance = 0;    // Forward travel distance for scenery & wakes
+      let currentBank = 0;       // Rolling bank when steering
+      let deckRoll = 0;
+      let deckPitch = 0;
+
+      // Active file transfer visual state (crates + speed boost + passing islands)
+      let transferActive = false;
+      let transferProgress = 0;  // 0 .. 1
+      let crateOpacity = 0;
+
+      // Pointer drag state for direct helm wheel steering
+      let isDraggingWheel = false;
+      let dragPrevAngle = 0;
+      const inputState = { left: false, right: false, up: false, down: false };
+
+      function getWheelGeometry() {
+        const radius = clamp(Math.min(vw, vh) * 0.145, 76, 128);
+        return {
+          cx: vw * 0.5,
+          cy: vh - radius * 0.58,
+          r: radius
+        };
+      }
+
+      function getPointerPos(e) {
+        if (e.touches && e.touches.length) {
+          return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        }
+        return { x: e.clientX, y: e.clientY };
+      }
+
+      function onWheelPointerDown(e) {
+        const pos = getPointerPos(e);
+        const w = getWheelGeometry();
+        const dist = Math.hypot(pos.x - w.cx, pos.y - w.cy);
+        if (dist <= w.r * 1.45) {
+          isDraggingWheel = true;
+          dragPrevAngle = Math.atan2(pos.y - w.cy, pos.x - w.cx);
+          canvas.classList.add('dragging');
+          if (e.cancelable) e.preventDefault();
+        }
+        unlockAudio();
+      }
+
+      function onWheelPointerMove(e) {
+        if (!isDraggingWheel) return;
+        const pos = getPointerPos(e);
+        const w = getWheelGeometry();
+        const cur = Math.atan2(pos.y - w.cy, pos.x - w.cx);
+        let delta = cur - dragPrevAngle;
+        if (delta > Math.PI) delta -= Math.PI * 2;
+        if (delta < -Math.PI) delta += Math.PI * 2;
+        dragPrevAngle = cur;
+        wheelTarget = clamp(wheelTarget + delta * 1.15, -Math.PI * 1.85, Math.PI * 1.85);
+        if (e.cancelable) e.preventDefault();
+      }
+
+      function onWheelPointerUp() {
+        isDraggingWheel = false;
+        canvas.classList.remove('dragging');
+      }
+
+      canvas.addEventListener('mousedown', onWheelPointerDown);
+      window.addEventListener('mousemove', onWheelPointerMove);
+      window.addEventListener('mouseup', onWheelPointerUp);
+      canvas.addEventListener('touchstart', onWheelPointerDown, { passive: false });
+      window.addEventListener('touchmove', onWheelPointerMove, { passive: false });
+      window.addEventListener('touchend', onWheelPointerUp);
+      window.addEventListener('touchcancel', onWheelPointerUp);
+
+      // On-screen D-Pad arrow buttons
+      document.querySelectorAll('.dpad-btn').forEach((btn) => {
+        const dir = btn.dataset.dir;
+        const activate = (e) => {
+          if (e.cancelable) e.preventDefault();
+          inputState[dir] = true;
+          btn.classList.add('active');
+          unlockAudio();
+        };
+        const deactivate = () => {
+          inputState[dir] = false;
+          btn.classList.remove('active');
+        };
+        btn.addEventListener('mousedown', activate);
+        btn.addEventListener('mouseup', deactivate);
+        btn.addEventListener('mouseleave', deactivate);
+        btn.addEventListener('touchstart', activate, { passive: false });
+        btn.addEventListener('touchend', deactivate);
+        btn.addEventListener('touchcancel', deactivate);
+      });
+
+      // Keyboard controls (ignore when focused inside an input field)
+      function isTypingTarget(el) {
+        return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+      }
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          drawer.classList.toggle('hidden');
+          return;
+        }
+        if (isTypingTarget(e.target)) return;
+
+        const key = e.key.toLowerCase();
+        if (key === 'h') {
+          drawer.classList.toggle('hidden');
+          return;
+        }
+        if (e.code === 'Space') {
+          e.preventDefault();
+          playFoghorn();
+          return;
+        }
+        if (e.key === 'ArrowLeft') { e.preventDefault(); inputState.left = true; unlockAudio(); }
+        if (e.key === 'ArrowRight') { e.preventDefault(); inputState.right = true; unlockAudio(); }
+        if (e.key === 'ArrowUp') { e.preventDefault(); inputState.up = true; unlockAudio(); }
+        if (e.key === 'ArrowDown') { e.preventDefault(); inputState.down = true; unlockAudio(); }
+      });
+
+      window.addEventListener('keyup', (e) => {
+        if (e.key === 'ArrowLeft') inputState.left = false;
+        if (e.key === 'ArrowRight') inputState.right = false;
+        if (e.key === 'ArrowUp') inputState.up = false;
+        if (e.key === 'ArrowDown') inputState.down = false;
+      });
+
+      // ============================================================
+      // 3. PROCEDURAL SCENERY DATA (STARS, CLOUDS, ISLANDS, SPRAY)
+      // ============================================================
+      const stars = Array.from({ length: 140 }, (_, i) => ({
+        angle: ((i * 2.39996) % (Math.PI * 2)),
+        y: Math.pow(Math.random(), 1.35) * 0.56,
+        r: 0.6 + Math.random() * 1.45,
+        phase: Math.random() * Math.PI * 2,
+        speed: 0.6 + Math.random() * 1.6
+      }));
+
+      const clouds = Array.from({ length: 14 }, () => ({
+        angle: Math.random() * Math.PI * 2,
+        y: 0.08 + Math.random() * 0.34,
+        scale: 0.65 + Math.random() * 1.15,
+        drift: 0.004 + Math.random() * 0.011,
+        puffs: 3 + Math.floor(Math.random() * 3)
+      }));
+
+      const islands = [
+        { angle: 0.45, width: 0.28, height: 0.085, hasLighthouse: true, dist: 1.0, phase: 0.2 },
+        { angle: 1.85, width: 0.36, height: 0.065, hasLighthouse: false, dist: 1.25, phase: 1.5 },
+        { angle: 3.35, width: 0.22, height: 0.095, hasLighthouse: true, dist: 0.92, phase: 2.8 },
+        { angle: 4.95, width: 0.44, height: 0.072, hasLighthouse: false, dist: 1.35, phase: 4.1 }
+      ];
+
+      const birds = Array.from({ length: 6 }, (_, i) => ({
+        angle: i * 1.04 + Math.random() * 0.4,
+        y: 0.16 + Math.random() * 0.16,
+        flapPhase: Math.random() * Math.PI * 2,
+        speed: 0.025 + Math.random() * 0.02,
+        size: 5 + Math.random() * 4
+      }));
+
+      const sprayParticles = [];
+
+      // ============================================================
+      // 4. WEB AUDIO SOUNDSCAPE (ON BY DEFAULT)
+      // ============================================================
+      let audioCtx = null;
+      let masterGain = null;
+      let surfFilter = null;
+      let surfGain = null;
+      let windFilter = null;
+      let windGain = null;
+      let soundEnabled = true;
+      let masterVolume = 0.65;
+      let nextCreakTime = 3.5;
+
+      function createNoiseBuffer(context, seconds = 3) {
+        const length = context.sampleRate * seconds;
+        const buffer = context.createBuffer(1, length, context.sampleRate);
+        const data = buffer.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0;
+        for (let i = 0; i < length; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.997 * b0 + white * 0.029;
+          b1 = 0.985 * b1 + white * 0.032;
+          b2 = 0.95 * b2 + white * 0.048;
+          data[i] = (b0 + b1 + b2 + white * 0.015) * 2.2;
+        }
+        return buffer;
+      }
+
+      function initAudio() {
+        if (audioCtx) return;
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) return;
+        try {
+          audioCtx = new AudioContextClass();
+          masterGain = audioCtx.createGain();
+          masterGain.gain.value = soundEnabled ? masterVolume : 0;
+          masterGain.connect(audioCtx.destination);
+
+          const noiseBuf = createNoiseBuffer(audioCtx, 4);
+
+          // Layer 1: Rolling ocean surf
+          const surfSrc = audioCtx.createBufferSource();
+          surfSrc.buffer = noiseBuf;
+          surfSrc.loop = true;
+          surfFilter = audioCtx.createBiquadFilter();
+          surfFilter.type = 'lowpass';
+          surfFilter.frequency.value = 340;
+          surfGain = audioCtx.createGain();
+          surfGain.gain.value = 0.36;
+          surfSrc.connect(surfFilter);
+          surfFilter.connect(surfGain);
+          surfGain.connect(masterGain);
+          surfSrc.start();
+
+          // Layer 2: Reactive mast wind
+          const windSrc = audioCtx.createBufferSource();
+          windSrc.buffer = noiseBuf;
+          windSrc.loop = true;
+          windFilter = audioCtx.createBiquadFilter();
+          windFilter.type = 'bandpass';
+          windFilter.frequency.value = 520;
+          windFilter.Q.value = 1.6;
+          windGain = audioCtx.createGain();
+          windGain.gain.value = 0.14;
+          windSrc.connect(windFilter);
+          windFilter.connect(windGain);
+          windGain.connect(masterGain);
+          windSrc.start();
+        } catch (err) {
+          audioCtx = null;
+        }
+      }
+
+      function unlockAudio() {
+        if (!soundEnabled) return;
+        initAudio();
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+      }
+
+      function updateAudioUI() {
+        document.getElementById('soundBtn').textContent = soundEnabled ? '🔊' : '🔇';
+        document.getElementById('drawerSoundBtn').textContent = soundEnabled ? 'Mute' : 'Unmute';
+        document.getElementById('audioStatus').textContent = soundEnabled ? 'On' : 'Muted';
+      }
+
+      function toggleSound() {
+        soundEnabled = !soundEnabled;
+        if (soundEnabled) {
+          unlockAudio();
+        }
+        if (masterGain && audioCtx) {
+          masterGain.gain.setTargetAtTime(soundEnabled ? masterVolume : 0, audioCtx.currentTime, 0.14);
+        }
+        updateAudioUI();
+      }
+
+      function playWoodCreak() {
+        if (!soundEnabled || !audioCtx || audioCtx.state !== 'running') return;
+        try {
+          const now = audioCtx.currentTime;
+          const osc = audioCtx.createOscillator();
+          const filt = audioCtx.createBiquadFilter();
+          const g = audioCtx.createGain();
+          osc.type = 'sawtooth';
+          const base = 68 + Math.random() * 24;
+          osc.frequency.setValueAtTime(base, now);
+          osc.frequency.exponentialRampToValueAtTime(base * 0.72, now + 0.45);
+          filt.type = 'bandpass';
+          filt.frequency.value = 240 + Math.random() * 140;
+          filt.Q.value = 5.5;
+          g.gain.setValueAtTime(0.0001, now);
+          g.gain.linearRampToValueAtTime(0.032 + seaIntensity * 0.028, now + 0.09);
+          g.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+          osc.connect(filt);
+          filt.connect(g);
+          g.connect(masterGain);
+          osc.start(now);
+          osc.stop(now + 0.6);
+        } catch (err) {}
+      }
+
+      // Cached soft-saturation curve for warm, loud brass foghorn output without digital clipping
+      let hornClipCurve = null;
+      function getHornClipCurve() {
+        if (hornClipCurve) return hornClipCurve;
+        const samples = 512;
+        const curve = new Float32Array(samples);
+        for (let i = 0; i < samples; i++) {
+          const x = (i * 2) / (samples - 1) - 1;
+          curve[i] = Math.tanh(x * 2.1);
+        }
+        hornClipCurve = curve;
+        return hornClipCurve;
+      }
+
+      function playFoghorn() {
+        unlockAudio();
+        if (!audioCtx) return;
+        try {
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
+          const now = audioCtx.currentTime;
+          const osc1 = audioCtx.createOscillator();
+          const osc2 = audioCtx.createOscillator();
+          const oscOct = audioCtx.createOscillator();
+          const sub = audioCtx.createOscillator();
+          const octGain = audioCtx.createGain();
+          const subGain = audioCtx.createGain();
+          const filt = audioCtx.createBiquadFilter();
+          const shaper = audioCtx.createWaveShaper();
+          const gain = audioCtx.createGain();
+
+          // Fundamental dual-detuned brass saws + octave harmonic (carries on phone/laptop speakers) + deep sub
+          osc1.type = 'sawtooth';
+          osc2.type = 'sawtooth';
+          oscOct.type = 'sawtooth';
+          sub.type = 'sine';
+          osc1.frequency.setValueAtTime(82.4, now);
+          osc2.frequency.setValueAtTime(83.2, now);
+          oscOct.frequency.setValueAtTime(164.8, now);
+          sub.frequency.setValueAtTime(41.2, now);
+          octGain.gain.value = 0.48;
+          subGain.gain.value = 0.85;
+
+          // Wider lowpass sweep with gentle resonance so brass overtones cut clearly through the surf
+          filt.type = 'lowpass';
+          filt.Q.value = 1.6;
+          filt.frequency.setValueAtTime(460, now);
+          filt.frequency.linearRampToValueAtTime(780, now + 0.3);
+          filt.frequency.exponentialRampToValueAtTime(340, now + 2.35);
+
+          shaper.curve = getHornClipCurve();
+          shaper.oversample = '2x';
+
+          gain.gain.setValueAtTime(0.0001, now);
+          gain.gain.linearRampToValueAtTime(0.98, now + 0.18);
+          gain.gain.setValueAtTime(0.9, now + 1.55);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + 2.65);
+
+          osc1.connect(filt);
+          osc2.connect(filt);
+          oscOct.connect(octGain);
+          octGain.connect(filt);
+          sub.connect(subGain);
+          subGain.connect(filt);
+          filt.connect(shaper);
+          shaper.connect(gain);
+          gain.connect(masterGain);
+
+          osc1.start(now);
+          osc2.start(now);
+          oscOct.start(now);
+          sub.start(now);
+          osc1.stop(now + 2.7);
+          osc2.stop(now + 2.7);
+          oscOct.stop(now + 2.7);
+          sub.stop(now + 2.7);
+        } catch (err) {}
+      }
+
+      function playChime() {
+        if (!soundEnabled || !audioCtx || audioCtx.state !== 'running') return;
+        try {
+          const now = audioCtx.currentTime;
+          [587.33, 880].forEach((freq, i) => {
+            const osc = audioCtx.createOscillator();
+            const g = audioCtx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + i * 0.08);
+            g.gain.setValueAtTime(0.0001, now + i * 0.08);
+            g.gain.linearRampToValueAtTime(0.09, now + i * 0.08 + 0.03);
+            g.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.08 + 0.85);
+            osc.connect(g);
+            g.connect(masterGain);
+            osc.start(now + i * 0.08);
+            osc.stop(now + i * 0.08 + 0.9);
+          });
+        } catch (err) {}
+      }
+
+      // Attempt starting sound on load and unlock automatically on first interaction
+      initAudio();
+      window.addEventListener('pointerdown', unlockAudio, { once: true });
+      window.addEventListener('keydown', unlockAudio, { once: true });
+
+      // ============================================================
+      // 5. UI THEME, MENU & CONTROLS
+      // ============================================================
+      function syncThemeButtons() {
+        const isLight = dayFactor > 0.5;
+        document.body.classList.toggle('light-theme', isLight);
+        document.getElementById('themeBtn').textContent = isLight ? '☀️' : '🌙';
+      }
+
+      document.getElementById('menuToggleBtn').addEventListener('click', () => {
+        drawer.classList.toggle('hidden');
+      });
+      document.getElementById('statusPill').addEventListener('click', () => {
+        drawer.classList.toggle('hidden');
+      });
+
+      document.getElementById('themeBtn').addEventListener('click', () => {
+        ambienceMode = dayFactor > 0.5 ? 'dark' : 'light';
+        document.querySelectorAll('[data-ambience]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.ambience === ambienceMode);
+        });
+        showToast(ambienceMode === 'light' ? 'Day mode' : 'Night mode');
+      });
+
+      document.querySelectorAll('[data-ambience]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          ambienceMode = btn.dataset.ambience;
+          document.querySelectorAll('[data-ambience]').forEach((b) => {
+            b.classList.toggle('active', b === btn);
+          });
+        });
+      });
+
+      document.querySelectorAll('[data-sea]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          seaMode = btn.dataset.sea;
+          document.querySelectorAll('[data-sea]').forEach((b) => {
+            b.classList.toggle('active', b === btn);
+          });
+        });
+      });
+
+      document.getElementById('soundBtn').addEventListener('click', toggleSound);
+      document.getElementById('drawerSoundBtn').addEventListener('click', toggleSound);
+      document.getElementById('hornBtn').addEventListener('click', playFoghorn);
+      document.getElementById('drawerHornBtn').addEventListener('click', playFoghorn);
+      document.getElementById('volumeSlider').addEventListener('input', (e) => {
+        masterVolume = parseFloat(e.target.value);
+        if (masterGain && audioCtx && soundEnabled) {
+          masterGain.gain.setTargetAtTime(masterVolume, audioCtx.currentTime, 0.06);
+        }
+      });
+
+      // ============================================================
+      // 6. END-TO-END ENCRYPTION (Web Crypto PBKDF2 + AES-GCM 256)
+      // ============================================================
+      let cryptoKey = null;
+      const APP_SALT = new TextEncoder().encode('voyage-ocean-v1-salt');
+
+      // Hash the room code with SHA-256 so signaling servers never see the raw code
+      async function deriveRoomId(code) {
+        const digest = await crypto.subtle.digest(
+          'SHA-256',
+          new TextEncoder().encode(`voyage-room:${code.trim().toUpperCase()}`)
+        );
+        return Array.from(new Uint8Array(digest))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('')
+          .slice(0, 24);
+      }
+
+      async function deriveKeyFromCode(code) {
+        const keyMaterial = await crypto.subtle.importKey(
+          'raw',
+          new TextEncoder().encode(code.trim().toUpperCase()),
+          'PBKDF2',
+          false,
+          ['deriveKey']
+        );
+        cryptoKey = await crypto.subtle.deriveKey(
+          {
+            name: 'PBKDF2',
+            salt: APP_SALT,
+            iterations: 100000,
+            hash: 'SHA-256'
+          },
+          keyMaterial,
+          { name: 'AES-GCM', length: 256 },
+          false,
+          ['encrypt', 'decrypt']
+        );
+      }
+
+      function bytesToBase64(bytes) {
+        let bin = '';
+        const step = 0x8000;
+        for (let i = 0; i < bytes.length; i += step) {
+          const slice = bytes.subarray(i, i + step);
+          bin += String.fromCharCode.apply(null, slice);
+        }
+        return btoa(bin);
+      }
+
+      function base64ToBytes(b64) {
+        const bin = atob(b64);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          out[i] = bin.charCodeAt(i);
+        }
+        return out;
+      }
+
+      async function encryptPayload(obj) {
+        if (!cryptoKey) throw new Error('Encryption key not ready');
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const encoded = new TextEncoder().encode(JSON.stringify(obj));
+        const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, cryptoKey, encoded);
+        return {
+          iv: bytesToBase64(iv),
+          ct: bytesToBase64(new Uint8Array(cipherBuf))
+        };
+      }
+
+      async function decryptPayload(packet) {
+        if (!cryptoKey) throw new Error('Encryption key not ready');
+        const iv = base64ToBytes(packet.iv);
+        const ct = base64ToBytes(packet.ct);
+        const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, cryptoKey, ct);
+        return JSON.parse(new TextDecoder().decode(plainBuf));
+      }
+
+      // ============================================================
+      // 7. INDEXEDDB PERSISTENT VAULT
+      // ============================================================
+      let db = null;
+      const autoDownloadToggle = document.getElementById('autoDownloadToggle');
+      try {
+        autoDownloadToggle.checked = localStorage.getItem('voyage_auto_dl') === '1';
+      } catch (err) {}
+      autoDownloadToggle.addEventListener('change', () => {
+        try {
+          localStorage.setItem('voyage_auto_dl', autoDownloadToggle.checked ? '1' : '0');
+        } catch (err) {}
+      });
+
+      try {
+        const openReq = indexedDB.open('voyage-ocean-vault', 1);
+        openReq.onupgradeneeded = (e) => {
+          const database = e.target.result;
+          if (!database.objectStoreNames.contains('items')) {
+            database.createObjectStore('items', { keyPath: 'id', autoIncrement: true });
+          }
+        };
+        openReq.onsuccess = (e) => {
+          db = e.target.result;
+          renderVault();
+        };
+      } catch (err) {
+        db = null;
+      }
+
+      function saveToVault(record) {
+        if (!db) return;
+        try {
+          const tx = db.transaction('items', 'readwrite');
+          tx.objectStore('items').add({
+            ...record,
+            ts: Date.now()
+          });
+          tx.oncomplete = () => renderVault();
+        } catch (err) {}
+      }
+
+      function triggerDownloadBlob(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename || 'cargo-file';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      }
+
+      function renderVault() {
+        const list = document.getElementById('vaultList');
+        if (!db) return;
+        try {
+          const tx = db.transaction('items', 'readonly');
+          const req = tx.objectStore('items').getAll();
+          req.onsuccess = () => {
+            const items = (req.result || []).sort((a, b) => b.ts - a.ts).slice(0, 40);
+            list.innerHTML = '';
+            if (!items.length) {
+              list.innerHTML = '<div class="muted" style="font-size:11px;text-align:center;padding:6px 0;">No saved items yet.</div>';
+              return;
+            }
+            items.forEach((item) => {
+              const row = document.createElement('div');
+              row.className = 'vault-item';
+
+              const name = document.createElement('div');
+              name.className = 'vault-name';
+              if (item.kind === 'file') {
+                name.textContent = `📦 ${item.name} (${formatBytes(item.size)})`;
+              } else {
+                name.textContent = `💬 ${item.text}`;
+              }
+
+              const btn = document.createElement('button');
+              btn.className = 'ctrl-btn';
+              btn.style.padding = '4px 8px';
+              btn.style.fontSize = '10.5px';
+              if (item.kind === 'file' && item.blob) {
+                btn.textContent = 'Save';
+                btn.addEventListener('click', () => triggerDownloadBlob(item.blob, item.name));
+              } else {
+                btn.textContent = 'Copy';
+                btn.addEventListener('click', () => copyText(item.text || '', 'Note copied'));
+              }
+
+              row.appendChild(name);
+              row.appendChild(btn);
+              list.appendChild(row);
+            });
+          };
+        } catch (err) {}
+      }
+
+      document.getElementById('clearVaultBtn').addEventListener('click', () => {
+        if (!db) return;
+        try {
+          const tx = db.transaction('items', 'readwrite');
+          tx.objectStore('items').clear();
+          tx.oncomplete = () => {
+            renderVault();
+            showToast('Vault cleared');
+          };
+        } catch (err) {}
+      });
+
+      // ============================================================
+      // 8. PEERJS CONNECTION, QR CODE, SILENT FALLBACK & FILE DROP
+      // ============================================================
+      let peer = null;
+      let conn = null;
+      let localChannel = null;
+      let transferResetTimer = null;
+      let activeRoomCode = '';
+      let activeRoomId = '';
+      let activeRoomRole = 'host';
+      let activeShowCode = true;
+      let sandboxFallbackMode = false;
+      let decryptQueue = Promise.resolve();
+      const incomingFiles = {};
+      const CHUNK_SIZE = 48 * 1024;
+      const progressBar = document.getElementById('progressBar');
+      const progressFill = document.getElementById('progressFill');
+      const progressText = document.getElementById('progressText');
+      const chatBox = document.getElementById('chatBox');
+
+      function isWebSocketBlockedError(err) {
+        if (!err) return false;
+        if (err.code === 18) return true;
+        const name = String(err.name || '');
+        const msg = String(err.message || err || '');
+        if (/securityerror/i.test(name) && /websocket|insecure|blocked|construct/i.test(msg)) return true;
+        if (/websocket/i.test(msg) && /blocked|security|sandbox|not allowed|failed to construct|disallowed/i.test(msg)) return true;
+        if (/operation is insecure/i.test(msg)) return true;
+        return false;
+      }
+
+      function isCanvasWebSocketBlocked() {
+        if (sandboxFallbackMode) return true;
+        try {
+          const proto = window.location.protocol;
+          if (proto === 'about:' || proto === 'data:' || proto === 'blob:') return true;
+          const ws = window.WebSocket;
+          if (typeof ws !== 'function') return true;
+          if (!ws.prototype || typeof ws.prototype.send !== 'function' || typeof ws.prototype.close !== 'function') return true;
+          const desc = Object.getOwnPropertyDescriptor(window, 'WebSocket');
+          if (desc && desc.writable === false && !desc.configurable) return true;
+          const src = Function.prototype.toString.call(ws);
+          if (!/\[native code\]/.test(src)) return true;
+          // Zero-arg probe throws TypeError in real browsers and SecurityError in blocked sandboxes
+          try {
+            new ws();
+          } catch (probeErr) {
+            if (isWebSocketBlockedError(probeErr)) return true;
+          }
+        } catch (err) {
+          return true;
+        }
+        return false;
+      }
+
+      // Catch stray WebSocket SecurityError rejections emitted internally by PeerJS
+      window.addEventListener('unhandledrejection', (event) => {
+        if (isWebSocketBlockedError(event.reason)) {
+          event.preventDefault();
+          sandboxFallbackMode = true;
+          if (activeRoomId && (!conn || !conn.open)) {
+            activateLocalFallback(activeRoomId, activeRoomCode, activeRoomRole, activeShowCode);
+          }
+        }
+      });
+
+      window.addEventListener('error', (event) => {
+        if (isWebSocketBlockedError(event.error || event.message)) {
+          event.preventDefault();
+          sandboxFallbackMode = true;
+          if (activeRoomId && (!conn || !conn.open)) {
+            activateLocalFallback(activeRoomId, activeRoomCode, activeRoomRole, activeShowCode);
+          }
+        }
+      });
+
+      function createEventedConn(sendFn, closeFn) {
+        const handlers = { open: [], data: [], close: [] };
+        const obj = {
+          open: false,
+          on(evt, fn) {
+            if (handlers[evt]) handlers[evt].push(fn);
+          },
+          emit(evt, arg) {
+            if (evt === 'open') obj.open = true;
+            if (evt === 'close') obj.open = false;
+            (handlers[evt] || []).forEach((fn) => fn(arg));
+          },
+          send(data) {
+            sendFn(data);
+          },
+          close() {
+            closeFn();
+            obj.emit('close');
+          }
+        };
+        return obj;
+      }
+
+      function createBroadcastConnection(roomId, role) {
+        if (typeof BroadcastChannel === 'undefined') return null;
+        let ch;
+        try {
+          ch = new BroadcastChannel(`voyage-link-${roomId}`);
+        } catch (err) {
+          return null;
+        }
+        localChannel = ch;
+        const c = createEventedConn(
+          (data) => {
+            try {
+              ch.postMessage({ __payload: data });
+            } catch (err) {}
+          },
+          () => {
+            try {
+              ch.close();
+            } catch (err) {}
+            if (localChannel === ch) localChannel = null;
+          }
+        );
+
+        ch.onmessage = (e) => {
+          const msg = e.data;
+          if (!msg) return;
+          if (msg.__sys === 'hello') {
+            if (!c.open) c.emit('open');
+            try { ch.postMessage({ __sys: 'ack' }); } catch (err) {}
+            return;
+          }
+          if (msg.__sys === 'host-ready' || msg.__sys === 'ack') {
+            if (!c.open) c.emit('open');
+            return;
+          }
+          if (msg.__payload !== undefined) {
+            if (!c.open) c.emit('open');
+            c.emit('data', msg.__payload);
+          }
+        };
+
+        try {
+          ch.postMessage({ __sys: role === 'host' ? 'host-ready' : 'hello' });
+        } catch (err) {}
+        return c;
+      }
+
+      function setConnState(state, label) {
+        const dot = document.getElementById('statusDot');
+        dot.className = `status-dot ${state}`;
+        document.getElementById('statusText').textContent = label;
+        document.getElementById('encLabel').style.display = state === 'online' ? 'inline' : 'none';
+      }
+
+      function cleanupPeer() {
+        if (conn) {
+          try { conn.close(); } catch (err) {}
+          conn = null;
+        }
+        if (localChannel) {
+          try { localChannel.close(); } catch (err) {}
+          localChannel = null;
+        }
+        if (peer) {
+          try { peer.destroy(); } catch (err) {}
+          peer = null;
+        }
+      }
+
+      const QR_BASE_URL = 'https://jingerlab.github.io/voyage/';
+
+      function renderQRCode(code) {
+        const wrapper = document.getElementById('qrWrapper');
+        const qrContainer = document.getElementById('qrCode');
+        qrContainer.innerHTML = '';
+        let qrText = `${QR_BASE_URL}?code=${encodeURIComponent(code)}`;
+        try {
+          const url = new URL(QR_BASE_URL);
+          url.searchParams.set('code', code);
+          qrText = url.toString();
+        } catch (err) {}
+        if (typeof QRCode !== 'undefined') {
+          new QRCode(qrContainer, {
+            text: qrText,
+            width: 148,
+            height: 148,
+            colorDark: '#0f172a',
+            colorLight: '#ffffff',
+            correctLevel: QRCode.CorrectLevel.M
+          });
+          wrapper.classList.add('show');
+        } else {
+          wrapper.classList.remove('show');
+        }
+      }
+
+      function activateLocalFallback(roomId, code, role, showCode) {
+        sandboxFallbackMode = true;
+        cleanupPeer();
+        document.getElementById('roomSubText').textContent = showCode ? 'Click code to copy · Local relay' : 'Local relay ready';
+        setConnState('waiting', showCode ? `${code} · Local Relay` : 'Local Relay');
+        const bc = createBroadcastConnection(roomId, role);
+        if (bc) {
+          attachConnection(bc, 'Connected · Local Relay');
+        }
+      }
+
+      function addChatMessage({ dir, text, fileBlob, fileName, fileSize }) {
+        // Remove initial empty placeholder if present
+        if (chatBox.children.length === 1 && chatBox.firstElementChild.classList.contains('muted')) {
+          chatBox.innerHTML = '';
+        }
+        const bubble = document.createElement('div');
+        bubble.className = `msg ${dir}`;
+
+        const content = document.createElement('div');
+        if (fileBlob) {
+          content.textContent = `📦 ${fileName} (${formatBytes(fileSize)})`;
+        } else {
+          content.textContent = text;
+        }
+        bubble.appendChild(content);
+
+        const meta = document.createElement('div');
+        meta.className = 'msg-meta';
+        const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const timeSpan = document.createElement('span');
+        timeSpan.textContent = timeStr;
+        meta.appendChild(timeSpan);
+
+        const actionBtn = document.createElement('button');
+        actionBtn.className = 'msg-action';
+        if (fileBlob) {
+          actionBtn.textContent = 'Download';
+          actionBtn.addEventListener('click', () => triggerDownloadBlob(fileBlob, fileName));
+        } else {
+          actionBtn.textContent = 'Copy';
+          actionBtn.addEventListener('click', () => copyText(text, 'Note copied'));
+        }
+        meta.appendChild(actionBtn);
+
+        bubble.appendChild(meta);
+        chatBox.appendChild(bubble);
+        chatBox.scrollTop = chatBox.scrollHeight;
+      }
+
+      function setTransferProgress(ratio, labelText, active = true) {
+        clearTimeout(transferResetTimer);
+        transferActive = active;
+        transferProgress = clamp(ratio, 0, 1);
+        progressBar.style.display = 'block';
+        progressText.style.display = 'block';
+        progressFill.style.width = `${Math.round(transferProgress * 100)}%`;
+        progressText.textContent = labelText;
+        if (!active || ratio >= 1) {
+          transferResetTimer = setTimeout(() => {
+            transferActive = false;
+            transferProgress = 0;
+            progressBar.style.display = 'none';
+            progressText.style.display = 'none';
+          }, 2600);
+        }
+      }
+
+      function handleDecryptedMessage(payload) {
+        if (!payload || !payload.t) return;
+
+        if (payload.t === 'msg') {
+          addChatMessage({ dir: 'in', text: payload.text });
+          saveToVault({ kind: 'msg', dir: 'in', text: payload.text });
+          playChime();
+          return;
+        }
+
+        if (payload.t === 'file-meta') {
+          incomingFiles[payload.id] = {
+            name: payload.name,
+            type: payload.mime || 'application/octet-stream',
+            size: payload.size,
+            totalChunks: payload.totalChunks,
+            chunks: [],
+            receivedBytes: 0,
+            startTs: performance.now()
+          };
+          setTransferProgress(0.02, `Receiving ${payload.name} (0%)`, true);
+          return;
+        }
+
+        if (payload.t === 'file-chunk') {
+          const entry = incomingFiles[payload.id];
+          if (!entry) return;
+          const bytes = base64ToBytes(payload.data);
+          entry.chunks[payload.idx] = bytes;
+          entry.receivedBytes += bytes.length;
+          const ratio = entry.size > 0 ? entry.receivedBytes / entry.size : 1;
+          const elapsed = Math.max(0.05, (performance.now() - entry.startTs) / 1000);
+          const rate = formatBytes(entry.receivedBytes / elapsed) + '/s';
+          setTransferProgress(ratio, `Receiving ${entry.name} · ${Math.round(ratio * 100)}% (${rate})`, true);
+          return;
+        }
+
+        if (payload.t === 'file-done') {
+          const entry = incomingFiles[payload.id];
+          if (!entry) return;
+          delete incomingFiles[payload.id];
+          const blob = new Blob(entry.chunks, { type: entry.type });
+          addChatMessage({ dir: 'in', fileBlob: blob, fileName: entry.name, fileSize: entry.size });
+          saveToVault({ kind: 'file', dir: 'in', name: entry.name, size: entry.size, blob });
+          setTransferProgress(1, `Arrived: ${entry.name}`, false);
+          playChime();
+          showToast(`Received ${entry.name}`);
+          if (autoDownloadToggle.checked) {
+            triggerDownloadBlob(blob, entry.name);
+          }
+        }
+      }
+
+      function attachConnection(c, openLabel = 'Connected · Encrypted') {
+        conn = c;
+        decryptQueue = Promise.resolve();
+
+        c.on('open', () => {
+          setConnState('online', openLabel);
+          document.getElementById('roomSubText').textContent = 'Encrypted link active';
+          playChime();
+          showToast('Devices paired');
+        });
+
+        c.on('close', () => {
+          if (conn === c) {
+            setConnState('waiting', activeShowCode && activeRoomCode ? `${activeRoomCode} · Disconnected` : 'Waiting...');
+            document.getElementById('roomSubText').textContent = 'Peer disconnected';
+          }
+        });
+
+        c.on('data', (packet) => {
+          if (!packet || !packet.iv || !packet.ct) return;
+          decryptQueue = decryptQueue.then(async () => {
+            try {
+              const payload = await decryptPayload(packet);
+              handleDecryptedMessage(payload);
+            } catch (err) {
+              showToast('Decryption error — check your code');
+            }
+          });
+        });
+      }
+
+      async function hostRoomWithCode(code, showCode, showQr) {
+        const normalized = code.trim().toUpperCase();
+        try {
+          cleanupPeer();
+          const roomId = await deriveRoomId(normalized);
+          activeRoomCode = normalized;
+          activeRoomId = roomId;
+          activeRoomRole = 'host';
+          activeShowCode = showCode;
+          await deriveKeyFromCode(normalized);
+          document.getElementById('pairControls').style.display = 'none';
+          document.getElementById('roomActiveBox').style.display = 'flex';
+          document.getElementById('roomCodeText').textContent = showCode ? normalized : '••••••';
+          if (showQr) {
+            renderQRCode(normalized);
+          } else {
+            document.getElementById('qrWrapper').classList.remove('show');
+          }
+
+          if (typeof Peer === 'undefined' || isCanvasWebSocketBlocked()) {
+            activateLocalFallback(roomId, normalized, 'host', showCode);
+            return;
+          }
+
+          document.getElementById('roomSubText').textContent = showCode ? 'Waiting for other device' : 'Waiting...';
+          setConnState('waiting', showCode ? `${normalized} · Waiting` : 'Waiting...');
+
+          let currentPeer;
+          try {
+            currentPeer = new Peer(`voyage-${roomId}`);
+            peer = currentPeer;
+          } catch (err) {
+            if (isWebSocketBlockedError(err)) {
+              activateLocalFallback(roomId, normalized, 'host', showCode);
+              return;
+            }
+            throw err;
+          }
+
+          currentPeer.on('connection', (c) => {
+            if (peer !== currentPeer) return;
+            attachConnection(c, 'Connected · Encrypted');
+          });
+          currentPeer.on('error', (err) => {
+            if (peer !== currentPeer) return;
+            if (isWebSocketBlockedError(err)) {
+              activateLocalFallback(roomId, normalized, 'host', showCode);
+              return;
+            }
+            setConnState('offline', `Error: ${err.type || 'connection'}`);
+            showToast(`Connection error: ${err.type || 'failed'}`);
+          });
+        } catch (err) {
+          if (isWebSocketBlockedError(err)) {
+            const fallbackCode = normalized || generateCode();
+            const fallbackId = activeRoomId || await deriveRoomId(fallbackCode);
+            activateLocalFallback(fallbackId, fallbackCode, 'host', showCode);
+          } else {
+            setConnState('offline', 'Connection failed');
+            showToast('Could not start room');
+          }
+        }
+      }
+
+      function hostRoom() {
+        return hostRoomWithCode(generateCode(), true, true);
+      }
+
+      async function joinRoom(optionalCode) {
+        const isFromQr = typeof optionalCode === 'string';
+        const raw = isFromQr ? optionalCode : document.getElementById('joinInput').value;
+        const code = raw.trim().toUpperCase();
+        if (code.length < 4) {
+          showToast('Enter a valid code');
+          return;
+        }
+        const showCode = isFromQr;
+        let roomId = '';
+        let didPromoteToHost = false;
+        try {
+          cleanupPeer();
+          roomId = await deriveRoomId(code);
+          activeRoomCode = code;
+          activeRoomId = roomId;
+          activeRoomRole = 'join';
+          activeShowCode = showCode;
+          await deriveKeyFromCode(code);
+          document.getElementById('joinInput').value = '';
+          document.getElementById('pairControls').style.display = 'none';
+          document.getElementById('roomActiveBox').style.display = 'flex';
+          document.getElementById('roomCodeText').textContent = showCode ? code : '••••••';
+          document.getElementById('qrWrapper').classList.remove('show');
+
+          if (typeof Peer === 'undefined' || isCanvasWebSocketBlocked()) {
+            activateLocalFallback(roomId, code, 'join', showCode);
+            return;
+          }
+
+          document.getElementById('roomSubText').textContent = 'Connecting...';
+          setConnState('waiting', 'Connecting...');
+
+          const clientId = `voyage-c-${generateCode()}-${Date.now().toString(36).slice(-4)}`;
+          let currentPeer;
+          try {
+            currentPeer = new Peer(clientId);
+            peer = currentPeer;
+          } catch (err) {
+            if (isWebSocketBlockedError(err)) {
+              activateLocalFallback(roomId, code, 'join', showCode);
+              return;
+            }
+            throw err;
+          }
+
+          currentPeer.on('open', () => {
+            if (peer !== currentPeer) return;
+            try {
+              attachConnection(currentPeer.connect(`voyage-${roomId}`), 'Connected · Encrypted');
+            } catch (err) {
+              if (isWebSocketBlockedError(err)) {
+                activateLocalFallback(roomId, code, 'join', showCode);
+              } else {
+                setConnState('offline', 'Connection failed');
+                showToast('Could not connect to peer');
+              }
+            }
+          });
+
+          currentPeer.on('error', (err) => {
+            if (peer !== currentPeer) return;
+            if (isWebSocketBlockedError(err)) {
+              activateLocalFallback(roomId, code, 'join', showCode);
+              return;
+            }
+            // If no peer is waiting on this code yet, open it as host so the other device connects cleanly
+            if (err && err.type === 'peer-unavailable' && !didPromoteToHost && activeRoomCode === code && (!conn || !conn.open)) {
+              didPromoteToHost = true;
+              hostRoomWithCode(code, showCode, false);
+              return;
+            }
+            setConnState('offline', `Error: ${err.type || 'connection'}`);
+            showToast(`Could not connect (${err.type || 'failed'})`);
+          });
+        } catch (err) {
+          if (isWebSocketBlockedError(err)) {
+            const fallbackId = roomId || activeRoomId || await deriveRoomId(code);
+            activateLocalFallback(fallbackId, code, 'join', showCode);
+          } else {
+            setConnState('offline', 'Connection failed');
+            showToast('Could not connect');
+          }
+        }
+      }
+
+      document.getElementById('hostBtn').addEventListener('click', hostRoom);
+      document.getElementById('joinBtn').addEventListener('click', () => joinRoom());
+      document.getElementById('joinInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') joinRoom();
+      });
+
+      document.getElementById('disconnectBtn').addEventListener('click', () => {
+        cleanupPeer();
+        clearTimeout(transferResetTimer);
+        transferActive = false;
+        transferProgress = 0;
+        activeRoomCode = '';
+        activeRoomId = '';
+        activeShowCode = true;
+        cryptoKey = null;
+        document.getElementById('joinInput').value = '';
+        progressBar.style.display = 'none';
+        progressText.style.display = 'none';
+        document.getElementById('qrWrapper').classList.remove('show');
+        document.getElementById('pairControls').style.display = 'flex';
+        document.getElementById('roomActiveBox').style.display = 'none';
+        setConnState('offline', 'Voyage · Local Deck');
+      });
+
+      document.getElementById('roomCodeText').addEventListener('click', () => {
+        const code = activeRoomCode || document.getElementById('roomCodeText').textContent;
+        if (code && code !== '------' && code !== '••••••') {
+          copyText(code, 'Code copied');
+        }
+      });
+
+      // Auto-connect if opened via QR link (?code=CODE)
+      window.addEventListener('DOMContentLoaded', () => {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          const autoCode = params.get('code');
+          if (autoCode && autoCode.trim().length >= 4) {
+            drawer.classList.remove('hidden');
+            showToast('Connecting...');
+            joinRoom(autoCode);
+          }
+        } catch (err) {}
+      });
+
+      // Encrypted messaging
+      async function sendMsg() {
+        const input = document.getElementById('chatInput');
+        const text = input.value.trim();
+        if (!text) return;
+        if (!conn || !conn.open || !cryptoKey) {
+          showToast('Connect two devices first');
+          return;
+        }
+        try {
+          const packet = await encryptPayload({ t: 'msg', text });
+          conn.send(packet);
+          input.value = '';
+          addChatMessage({ dir: 'out', text });
+          saveToVault({ kind: 'msg', dir: 'out', text });
+        } catch (err) {
+          showToast('Could not send note');
+        }
+      }
+
+      document.getElementById('sendMsgBtn').addEventListener('click', sendMsg);
+      document.getElementById('chatInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') sendMsg();
+      });
+
+      // Multi-file chunked encrypted cargo drop
+      async function sendFiles(fileList) {
+        if (!fileList || !fileList.length) return;
+        if (!conn || !conn.open || !cryptoKey) {
+          showToast('Connect two devices to send files');
+          return;
+        }
+        for (const file of Array.from(fileList)) {
+          await sendSingleFile(file);
+        }
+      }
+
+      async function sendSingleFile(file) {
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+        const startTs = performance.now();
+
+        try {
+          setTransferProgress(0.01, `Loading ${file.name}...`, true);
+          const metaPacket = await encryptPayload({
+            t: 'file-meta',
+            id,
+            name: file.name,
+            mime: file.type || 'application/octet-stream',
+            size: file.size,
+            totalChunks
+          });
+          conn.send(metaPacket);
+
+          for (let idx = 0; idx < totalChunks; idx++) {
+            const start = idx * CHUNK_SIZE;
+            const end = Math.min(file.size, start + CHUNK_SIZE);
+            const buf = await file.slice(start, end).arrayBuffer();
+            const chunkPacket = await encryptPayload({
+              t: 'file-chunk',
+              id,
+              idx,
+              data: bytesToBase64(new Uint8Array(buf))
+            });
+            conn.send(chunkPacket);
+            const ratio = file.size > 0 ? end / file.size : 1;
+            const elapsed = Math.max(0.05, (performance.now() - startTs) / 1000);
+            const rate = formatBytes(end / elapsed) + '/s';
+            setTransferProgress(ratio, `Shipping ${file.name} · ${Math.round(ratio * 100)}% (${rate})`, true);
+            if (idx % 3 === 2) {
+              await new Promise((r) => setTimeout(r, 4));
+            }
+          }
+
+          const donePacket = await encryptPayload({ t: 'file-done', id });
+          conn.send(donePacket);
+
+          addChatMessage({ dir: 'out', fileBlob: file, fileName: file.name, fileSize: file.size });
+          saveToVault({ kind: 'file', dir: 'out', name: file.name, size: file.size, blob: file });
+          setTransferProgress(1, `Delivered: ${file.name}`, false);
+          playChime();
+        } catch (err) {
+          setTransferProgress(0, 'Transfer failed', false);
+          showToast(`Failed to send ${file.name}`);
+        }
+      }
+
+      const dropZone = document.getElementById('dropZone');
+      const fileInput = document.getElementById('fileInput');
+      dropZone.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', (e) => {
+        sendFiles(e.target.files);
+        e.target.value = '';
+      });
+      dropZone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropZone.classList.add('dragover');
+      });
+      dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+      dropZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropZone.classList.remove('dragover');
+        if (e.dataTransfer && e.dataTransfer.files) {
+          sendFiles(e.dataTransfer.files);
+        }
+      });
+
+      // ============================================================
+      // 9. REALISTIC RENDERING HELPERS (SKY, OCEAN, ISLANDS, DECK)
+      // ============================================================
+      // Interpolate two [r, g, b] arrays and return a clamped [r, g, b] array for safe nesting
+      function mixRgbArr(c1, c2, t) {
+        const k = clamp(t, 0, 1);
+        return [
+          Math.round(lerp(c1[0], c2[0], k)),
+          Math.round(lerp(c1[1], c2[1], k)),
+          Math.round(lerp(c1[2], c2[2], k))
+        ];
+      }
+
+      function mixRgb(c1, c2, t) {
+        const [r, g, b] = mixRgbArr(c1, c2, t);
+        return `rgb(${r},${g},${b})`;
+      }
+
+      function normalizeAngle(a) {
+        let r = a % (Math.PI * 2);
+        if (r > Math.PI) r -= Math.PI * 2;
+        if (r < -Math.PI) r += Math.PI * 2;
+        return r;
+      }
+
+      function drawSkyAndAtmosphere(horizonY, headingRad) {
+        const duskAmt = Math.max(0, 1 - Math.abs(dayFactor - 0.45) / 0.35);
+
+        const topColor = mixRgb(
+          mixRgbArr([7, 13, 28], [46, 124, 206], dayFactor),
+          [66, 56, 108],
+          duskAmt * 0.55
+        );
+        const midColor = mixRgb(
+          mixRgbArr([18, 30, 56], [116, 178, 232], dayFactor),
+          [166, 104, 118],
+          duskAmt * 0.55
+        );
+        const lowColor = mixRgb(
+          mixRgbArr([34, 54, 86], [218, 236, 250], dayFactor),
+          [246, 176, 122],
+          duskAmt * 0.72
+        );
+
+        const skyGrad = ctx.createLinearGradient(0, -80, 0, horizonY + 12);
+        skyGrad.addColorStop(0, topColor);
+        skyGrad.addColorStop(0.58, midColor);
+        skyGrad.addColorStop(1, lowColor);
+        ctx.fillStyle = skyGrad;
+        ctx.fillRect(-vw * 0.3, -vh * 0.3, vw * 1.6, horizonY + vh * 0.35);
+
+        // Twinkling stars (night / dusk)
+        const starVis = clamp((0.68 - dayFactor) / 0.55, 0, 1);
+        if (starVis > 0.01) {
+          for (let i = 0; i < stars.length; i++) {
+            const s = stars[i];
+            const rel = normalizeAngle(s.angle - headingRad);
+            if (Math.abs(rel) > 1.35) continue;
+            const sx = vw * 0.5 + (rel / 1.15) * (vw * 0.65);
+            const sy = s.y * horizonY;
+            const twinkle = 0.55 + 0.45 * Math.sin(simTime * s.speed + s.phase);
+            ctx.fillStyle = `rgba(241, 245, 249, ${starVis * twinkle})`;
+            ctx.beginPath();
+            ctx.arc(sx, sy, s.r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        // Sun & Moon positions sweep across horizon with ship heading
+        const sunRel = normalizeAngle(0.0 - headingRad);
+        const sunX = vw * 0.5 + (sunRel / 1.35) * (vw * 0.68);
+        const sunY = horizonY * (0.86 - dayFactor * 0.58);
+        if (dayFactor > 0.14 && Math.abs(sunRel) < 1.9) {
+          const sunGlow = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 175);
+          sunGlow.addColorStop(0, `rgba(255, 250, 224, ${0.9 * dayFactor})`);
+          sunGlow.addColorStop(0.22, `rgba(254, 215, 140, ${0.46 * dayFactor})`);
+          sunGlow.addColorStop(1, 'rgba(254, 215, 140, 0)');
+          ctx.fillStyle = sunGlow;
+          ctx.beginPath();
+          ctx.arc(sunX, sunY, 175, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = `rgba(255, 253, 240, ${clamp(dayFactor * 1.15, 0, 1)})`;
+          ctx.beginPath();
+          ctx.arc(sunX, sunY, 26, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        const moonRel = normalizeAngle(0.28 - headingRad);
+        const moonX = vw * 0.5 + (moonRel / 1.35) * (vw * 0.68);
+        const moonY = horizonY * (0.28 + dayFactor * 0.45);
+        const moonAlpha = clamp((0.62 - dayFactor) / 0.45, 0, 1);
+        if (moonAlpha > 0.02 && Math.abs(moonRel) < 1.9) {
+          const mGlow = ctx.createRadialGradient(moonX, moonY, 6, moonX, moonY, 130);
+          mGlow.addColorStop(0, `rgba(226, 238, 255, ${0.52 * moonAlpha})`);
+          mGlow.addColorStop(1, 'rgba(186, 212, 255, 0)');
+          ctx.fillStyle = mGlow;
+          ctx.beginPath();
+          ctx.arc(moonX, moonY, 130, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.save();
+          ctx.globalAlpha = moonAlpha;
+          ctx.fillStyle = '#e2e8f0';
+          ctx.beginPath();
+          ctx.arc(moonX, moonY, 21, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.32)';
+          ctx.beginPath();
+          ctx.arc(moonX - 6, moonY - 4, 4.5, 0, Math.PI * 2);
+          ctx.arc(moonX + 7, moonY + 5, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Layered drifting clouds
+        for (let i = 0; i < clouds.length; i++) {
+          const cl = clouds[i];
+          cl.angle += cl.drift * 0.016 * (1 + seaIntensity * 0.8);
+          const rel = normalizeAngle(cl.angle - headingRad);
+          if (Math.abs(rel) > 1.55) continue;
+          const cx = vw * 0.5 + (rel / 1.1) * (vw * 0.65);
+          const cy = cl.y * horizonY;
+          const alpha = lerp(0.11, 0.64, dayFactor);
+          const baseCol = duskAmt > 0.35
+            ? `rgba(255, 224, 206, ${alpha})`
+            : dayFactor > 0.5
+              ? `rgba(255, 255, 255, ${alpha})`
+              : `rgba(148, 163, 184, ${alpha * 0.9})`;
+
+          ctx.fillStyle = baseCol;
+          const rBase = 24 * cl.scale;
+          ctx.beginPath();
+          for (let p = 0; p < cl.puffs; p++) {
+            const ox = (p - (cl.puffs - 1) * 0.5) * rBase * 1.15;
+            const oy = Math.sin(p * 1.4) * rBase * 0.18;
+            ctx.arc(cx + ox, cy + oy, rBase * (0.72 + (p === 1 ? 0.32 : 0.08)), 0, Math.PI * 2);
+          }
+          ctx.fill();
+        }
+
+        // Subtle gliding seabirds in daylight
+        if (dayFactor > 0.38) {
+          ctx.strokeStyle = `rgba(30, 41, 59, ${0.42 * (dayFactor - 0.35)})`;
+          ctx.lineWidth = 1.6;
+          for (let i = 0; i < birds.length; i++) {
+            const b = birds[i];
+            b.angle += b.speed * 0.016;
+            const rel = normalizeAngle(b.angle - headingRad);
+            if (Math.abs(rel) > 1.3) continue;
+            const bx = vw * 0.5 + (rel / 1.05) * (vw * 0.62);
+            const by = b.y * horizonY + Math.sin(simTime * 1.6 + b.flapPhase) * 6;
+            const wing = Math.sin(simTime * 5.2 + b.flapPhase) * b.size * 0.55;
+            ctx.beginPath();
+            ctx.moveTo(bx - b.size, by + wing);
+            ctx.quadraticCurveTo(bx - b.size * 0.4, by - b.size * 0.5, bx, by);
+            ctx.quadraticCurveTo(bx + b.size * 0.4, by - b.size * 0.5, bx + b.size, by + wing);
+            ctx.stroke();
+          }
+        }
+
+        return { lightX: dayFactor > 0.48 ? sunX : moonX };
+      }
+
+      function drawIslands(horizonY, headingRad) {
+        const islandColor = mixRgb([14, 24, 42], [68, 96, 114], dayFactor);
+        const ridgeColor = mixRgb([10, 18, 32], [52, 78, 96], dayFactor);
+        const travelBoost = transferActive ? 1.85 : 1.0;
+
+        for (let i = 0; i < islands.length; i++) {
+          const isl = islands[i];
+          // Approach cycle driven by forward ship motion
+          const cycle = ((travelDistance * 0.014 * travelBoost + isl.phase) % 1.0);
+          const closeness = 0.52 + cycle * 0.95;
+          const rel = normalizeAngle(isl.angle - headingRad + Math.sin(cycle * Math.PI * 2) * 0.14);
+          if (Math.abs(rel) > 1.45) continue;
+
+          const ix = vw * 0.5 + (rel / 1.05) * (vw * 0.66);
+          const w = vw * isl.width * closeness;
+          const h = vh * isl.height * closeness;
+
+          ctx.fillStyle = islandColor;
+          ctx.beginPath();
+          ctx.moveTo(ix - w * 0.5, horizonY + 2);
+          ctx.quadraticCurveTo(ix - w * 0.25, horizonY - h * 0.9, ix, horizonY - h);
+          ctx.quadraticCurveTo(ix + w * 0.28, horizonY - h * 0.72, ix + w * 0.5, horizonY + 2);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillStyle = ridgeColor;
+          ctx.beginPath();
+          ctx.moveTo(ix - w * 0.18, horizonY + 2);
+          ctx.quadraticCurveTo(ix + w * 0.08, horizonY - h * 0.62, ix + w * 0.35, horizonY + 2);
+          ctx.closePath();
+          ctx.fill();
+
+          if (isl.hasLighthouse) {
+            const lx = ix + w * 0.08;
+            const ly = horizonY - h * 0.78;
+            const lh = 14 * closeness;
+            ctx.fillStyle = dayFactor > 0.5 ? '#f8fafc' : '#94a3b8';
+            ctx.fillRect(lx - 2 * closeness, ly - lh, 4 * closeness, lh);
+            ctx.fillStyle = '#ef4444';
+            ctx.fillRect(lx - 2.3 * closeness, ly - lh * 1.16, 4.6 * closeness, lh * 0.2);
+
+            // Rotating warm lighthouse beam at night or dusk
+            if (dayFactor < 0.72) {
+              const beamPulse = Math.max(0, Math.sin(simTime * 1.8 + i * 2.1));
+              const beamAlpha = (0.72 - dayFactor) * 0.65 * (0.3 + beamPulse * 0.7);
+              const bx = lx;
+              const by = ly - lh * 1.1;
+              const beamLen = 95 * closeness * (0.5 + beamPulse * 0.8);
+              const bGrad = ctx.createRadialGradient(bx, by, 1, bx, by, beamLen);
+              bGrad.addColorStop(0, `rgba(254, 240, 138, ${beamAlpha})`);
+              bGrad.addColorStop(1, 'rgba(254, 240, 138, 0)');
+              ctx.fillStyle = bGrad;
+              ctx.beginPath();
+              ctx.arc(bx, by, beamLen, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+      }
+
+      function drawOcean(horizonY, lightX, headingRad) {
+        const seaTop = mixRgb([12, 34, 62], [30, 118, 168], dayFactor);
+        const seaBot = mixRgb([4, 14, 28], [11, 56, 94], dayFactor);
+
+        const baseGrad = ctx.createLinearGradient(0, horizonY, 0, vh);
+        baseGrad.addColorStop(0, seaTop);
+        baseGrad.addColorStop(1, seaBot);
+        ctx.fillStyle = baseGrad;
+        ctx.fillRect(-vw * 0.3, horizonY - 2, vw * 1.6, vh - horizonY + vh * 0.4);
+
+        // Multi-harmonic perspective wave layers
+        const layers = 16;
+        const speedScroll = travelDistance * 0.9;
+        for (let i = 0; i < layers; i++) {
+          const depth = (i + 1) / layers;
+          const p = Math.pow(depth, 1.9);
+          const yBase = horizonY + p * (vh - horizonY + 40);
+          const amp = (4 + seaIntensity * 22) * (0.28 + depth * 1.05);
+          const freq = 0.012 - depth * 0.004;
+          const waveSpeed = simTime * (1.25 + seaIntensity * 1.6) + i * 0.72 + speedScroll * (0.2 + depth * 0.55);
+          const lateralShift = headingRad * (70 + depth * 190);
+
+          const layerColor = mixRgb(
+            mixRgbArr([14, 38, 68], [32, 126, 178], dayFactor),
+            mixRgbArr([5, 16, 34], [10, 58, 98], dayFactor),
+            depth
+          );
+
+          ctx.fillStyle = layerColor;
+          ctx.beginPath();
+          ctx.moveTo(-vw * 0.25, vh + 120);
+          const step = Math.max(22, vw / 28);
+          for (let x = -vw * 0.25; x <= vw * 1.25; x += step) {
+            const wx = x + lateralShift;
+            const y = yBase
+              + Math.sin(wx * freq + waveSpeed) * amp
+              + Math.sin(wx * freq * 2.15 - waveSpeed * 0.8 + i) * amp * 0.38
+              + Math.cos(wx * freq * 0.65 + waveSpeed * 1.25) * amp * 0.24;
+            ctx.lineTo(x, y);
+          }
+          ctx.lineTo(vw * 1.25, vh + 120);
+          ctx.closePath();
+          ctx.fill();
+
+          // Subtle crest sheen & foam caps on nearer rougher swells
+          if (i % 2 === 1) {
+            ctx.strokeStyle = dayFactor > 0.5
+              ? `rgba(240, 249, 255, ${(0.1 + seaIntensity * 0.2) * (0.4 + depth * 0.6)})`
+              : `rgba(186, 230, 253, ${(0.06 + seaIntensity * 0.14) * (0.35 + depth * 0.65)})`;
+            ctx.lineWidth = 1.2 + depth * 1.4;
+            ctx.beginPath();
+            for (let x = -vw * 0.2; x <= vw * 1.2; x += step) {
+              const wx = x + lateralShift;
+              const y = yBase
+                + Math.sin(wx * freq + waveSpeed) * amp
+                + Math.sin(wx * freq * 2.15 - waveSpeed * 0.8 + i) * amp * 0.38
+                + Math.cos(wx * freq * 0.65 + waveSpeed * 1.25) * amp * 0.24;
+              if (x === -vw * 0.2) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+          }
+
+          // Sun / moon reflection glints shimmering along wave crests
+          const glintWidth = (18 + depth * 185);
+          const glintAlpha = (dayFactor > 0.48 ? 0.36 * dayFactor : 0.22 * (1 - dayFactor)) * (1 - depth * 0.45);
+          if (glintAlpha > 0.02) {
+            const gX = lightX + Math.sin(simTime * 2.4 + i * 1.3) * 14;
+            const gY = yBase + Math.sin(waveSpeed + i) * amp * 0.5;
+            ctx.fillStyle = dayFactor > 0.48
+              ? `rgba(255, 248, 214, ${glintAlpha})`
+              : `rgba(226, 238, 255, ${glintAlpha})`;
+            ctx.beginPath();
+            ctx.ellipse(gX, gY, glintWidth * 0.42, 1.8 + depth * 2.6, 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+
+      function drawWakeAndSpray(horizonY, dt) {
+        const bowY = vh * 0.63;
+        const speedNorm = clamp(Math.abs(shipSpeed) / 14, 0.15, 1.4);
+
+        // Emit dynamic bow spray droplets when moving fast or in rougher seas
+        const emitCount = Math.floor((1 + seaIntensity * 2.2) * speedNorm + (transferActive ? 2 : 0));
+        for (let i = 0; i < emitCount; i++) {
+          if (sprayParticles.length > 90) break;
+          const side = Math.random() < 0.5 ? -1 : 1;
+          sprayParticles.push({
+            x: vw * 0.5 + side * (24 + Math.random() * vw * 0.16),
+            y: bowY + Math.random() * vh * 0.14,
+            vx: side * (55 + Math.random() * 140) * speedNorm,
+            vy: (-40 - Math.random() * 90) * (0.5 + seaIntensity * 0.7),
+            life: 0,
+            maxLife: 0.45 + Math.random() * 0.55,
+            r: 1.5 + Math.random() * 3.2
+          });
+        }
+
+        // Update & draw spray
+        for (let i = sprayParticles.length - 1; i >= 0; i--) {
+          const p = sprayParticles[i];
+          p.life += dt;
+          if (p.life >= p.maxLife) {
+            sprayParticles.splice(i, 1);
+            continue;
+          }
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.vy += 240 * dt;
+          const a = (1 - p.life / p.maxLife) * (dayFactor > 0.5 ? 0.68 : 0.38);
+          ctx.fillStyle = `rgba(240, 249, 255, ${a})`;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      function drawCurvedShipDeck(dt) {
+        const cx = vw * 0.5;
+        const bowTipY = vh * 0.585 + Math.sin(simTime * 1.4) * 3;
+        const deckBottomY = vh + 60;
+        const halfBowWidth = vw * 0.48;
+        const turnLean = currentBank * 14;
+
+        ctx.save();
+        ctx.translate(cx, vh * 0.85);
+        ctx.rotate(deckRoll + currentBank * 0.055);
+        ctx.translate(-cx, -vh * 0.85 + deckPitch * 12);
+
+        // Curved billowing jib sail peeking softly on upper left/right without blocking view
+        const sailBillow = Math.sin(simTime * 1.35) * 10 + seaIntensity * 14;
+        const sailColor = dayFactor > 0.5 ? 'rgba(248, 250, 252, 0.78)' : 'rgba(148, 163, 184, 0.34)';
+        ctx.fillStyle = sailColor;
+        ctx.beginPath();
+        ctx.moveTo(cx - vw * 0.02, -40);
+        ctx.quadraticCurveTo(cx - vw * 0.24 - sailBillow, vh * 0.16, cx - vw * 0.28, vh * 0.34);
+        ctx.quadraticCurveTo(cx - vw * 0.12, vh * 0.31, cx - vw * 0.02, vh * 0.27);
+        ctx.closePath();
+        ctx.fill();
+
+        // Rigging forestay cables curving down to the bowsprit
+        ctx.strokeStyle = dayFactor > 0.5 ? 'rgba(30, 41, 59, 0.45)' : 'rgba(203, 213, 225, 0.28)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(cx, -30);
+        ctx.quadraticCurveTo(cx + turnLean * 0.5, vh * 0.24, cx, bowTipY - 26);
+        ctx.stroke();
+
+        // Tapered wooden bowsprit extending into the sea
+        const spritGrad = ctx.createLinearGradient(cx - 10, bowTipY, cx + 10, bowTipY);
+        spritGrad.addColorStop(0, '#3b2416');
+        spritGrad.addColorStop(0.5, '#6b4226');
+        spritGrad.addColorStop(1, '#2a180e');
+        ctx.fillStyle = spritGrad;
+        ctx.beginPath();
+        ctx.moveTo(cx - 13, bowTipY + 46);
+        ctx.lineTo(cx - 4, bowTipY - 42);
+        ctx.lineTo(cx + 4, bowTipY - 42);
+        ctx.lineTo(cx + 13, bowTipY + 46);
+        ctx.closePath();
+        ctx.fill();
+
+        // Warm bow lantern hanging near port side rail
+        const lanX = cx - halfBowWidth * 0.34;
+        const lanY = bowTipY + 46;
+        const lanGlow = clamp((0.78 - dayFactor) * 1.1, 0.12, 0.9);
+        const lg = ctx.createRadialGradient(lanX, lanY, 2, lanX, lanY, 54);
+        lg.addColorStop(0, `rgba(253, 224, 71, ${0.85 * lanGlow})`);
+        lg.addColorStop(0.4, `rgba(251, 146, 60, ${0.32 * lanGlow})`);
+        lg.addColorStop(1, 'rgba(251, 146, 60, 0)');
+        ctx.fillStyle = lg;
+        ctx.beginPath();
+        ctx.arc(lanX, lanY, 54, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath();
+        ctx.arc(lanX, lanY, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Curved wooden hull outer gunwale rim
+        const gunwaleGrad = ctx.createLinearGradient(0, bowTipY, 0, deckBottomY);
+        gunwaleGrad.addColorStop(0, dayFactor > 0.5 ? '#5c3820' : '#2f1c11');
+        gunwaleGrad.addColorStop(1, dayFactor > 0.5 ? '#361f11' : '#1b1009');
+        ctx.fillStyle = gunwaleGrad;
+        ctx.beginPath();
+        ctx.moveTo(cx, bowTipY);
+        ctx.quadraticCurveTo(cx + halfBowWidth * 0.72, bowTipY + vh * 0.055, cx + halfBowWidth * 1.25, deckBottomY);
+        ctx.lineTo(cx - halfBowWidth * 1.25, deckBottomY);
+        ctx.quadraticCurveTo(cx - halfBowWidth * 0.72, bowTipY + vh * 0.055, cx, bowTipY);
+        ctx.closePath();
+        ctx.fill();
+
+        // Inner curved varnished teak deck surface
+        const deckGrad = ctx.createLinearGradient(0, bowTipY + 14, 0, deckBottomY);
+        deckGrad.addColorStop(0, dayFactor > 0.5 ? '#9c6b42' : '#4a311e');
+        deckGrad.addColorStop(0.55, dayFactor > 0.5 ? '#7c502f' : '#352214');
+        deckGrad.addColorStop(1, dayFactor > 0.5 ? '#57361e' : '#23160c');
+        ctx.fillStyle = deckGrad;
+        ctx.beginPath();
+        ctx.moveTo(cx, bowTipY + 18);
+        ctx.quadraticCurveTo(cx + halfBowWidth * 0.65, bowTipY + vh * 0.068, cx + halfBowWidth * 1.12, deckBottomY);
+        ctx.lineTo(cx - halfBowWidth * 1.12, deckBottomY);
+        ctx.quadraticCurveTo(cx - halfBowWidth * 0.65, bowTipY + vh * 0.068, cx, bowTipY + 18);
+        ctx.closePath();
+        ctx.fill();
+
+        // Curved perspective plank seams radiating smoothly from the bow
+        ctx.save();
+        ctx.clip();
+        ctx.strokeStyle = dayFactor > 0.5 ? 'rgba(42, 24, 12, 0.36)' : 'rgba(10, 6, 4, 0.5)';
+        ctx.lineWidth = 1.6;
+        for (let i = -8; i <= 8; i++) {
+          const t = i / 8;
+          ctx.beginPath();
+          ctx.moveTo(cx + t * 24, bowTipY + 14);
+          ctx.quadraticCurveTo(cx + t * halfBowWidth * 0.58, vh * 0.78, cx + t * halfBowWidth * 1.18, deckBottomY);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // Highlight rim along curved top gunwale rail
+        ctx.strokeStyle = dayFactor > 0.5 ? 'rgba(255, 226, 188, 0.34)' : 'rgba(186, 152, 118, 0.2)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(cx - halfBowWidth * 1.12, deckBottomY);
+        ctx.quadraticCurveTo(cx - halfBowWidth * 0.66, bowTipY + vh * 0.06, cx, bowTipY + 6);
+        ctx.quadraticCurveTo(cx + halfBowWidth * 0.66, bowTipY + vh * 0.06, cx + halfBowWidth * 1.12, deckBottomY);
+        ctx.stroke();
+
+        // Cargo crates visibly load onto the deck during file transfers
+        const targetCrateAlpha = transferActive ? 1 : 0;
+        crateOpacity = lerp(crateOpacity, targetCrateAlpha, Math.min(1, dt * 4.5));
+        if (crateOpacity > 0.02) {
+          const crateSpecs = [
+            { x: cx - 108, y: bowTipY + 78, w: 48, h: 36, threshold: 0.0 },
+            { x: cx + 62, y: bowTipY + 84, w: 50, h: 38, threshold: 0.22 },
+            { x: cx - 80, y: bowTipY + 114, w: 44, h: 34, threshold: 0.48 },
+            { x: cx + 36, y: bowTipY + 120, w: 46, h: 35, threshold: 0.72 }
+          ];
+          for (let i = 0; i < crateSpecs.length; i++) {
+            const c = crateSpecs[i];
+            const appear = clamp((transferProgress - c.threshold) / 0.16, 0, 1);
+            const alpha = crateOpacity * (transferProgress === 0 ? 1 : Math.max(0.25, appear));
+            ctx.save();
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = dayFactor > 0.5 ? '#b47d47' : '#6c492a';
+            ctx.strokeStyle = dayFactor > 0.5 ? '#4a2d16' : '#24140a';
+            ctx.lineWidth = 2;
+            ctx.fillRect(c.x, c.y, c.w, c.h);
+            ctx.strokeRect(c.x, c.y, c.w, c.h);
+            // Cross slats
+            ctx.beginPath();
+            ctx.moveTo(c.x, c.y);
+            ctx.lineTo(c.x + c.w, c.y + c.h);
+            ctx.moveTo(c.x + c.w, c.y);
+            ctx.lineTo(c.x, c.y + c.h);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+
+        // Foreground interactive curved wooden helm wheel
+        drawHelmWheel();
+
+        ctx.restore();
+      }
+
+      function drawHelmWheel() {
+        const w = getWheelGeometry();
+        ctx.save();
+        ctx.translate(w.cx, w.cy);
+
+        // Pedestal binnacle column behind wheel
+        const pedGrad = ctx.createLinearGradient(-22, 0, 22, 0);
+        pedGrad.addColorStop(0, '#1e120a');
+        pedGrad.addColorStop(0.5, '#4c2f1b');
+        pedGrad.addColorStop(1, '#1e120a');
+        ctx.fillStyle = pedGrad;
+        ctx.beginPath();
+        ctx.moveTo(-20, 0);
+        ctx.lineTo(20, 0);
+        ctx.lineTo(30, w.r * 1.15);
+        ctx.lineTo(-30, w.r * 1.15);
+        ctx.closePath();
+        ctx.fill();
+
+        // Rotate wheel rim, spokes & king-spoke marker
+        ctx.rotate(wheelAngle);
+
+        const spokeCount = 8;
+        for (let i = 0; i < spokeCount; i++) {
+          const ang = (i * Math.PI * 2) / spokeCount - Math.PI / 2;
+          ctx.save();
+          ctx.rotate(ang);
+
+          // Turned wooden spoke + outer handle
+          ctx.strokeStyle = i === 0 ? '#d9a441' : (dayFactor > 0.5 ? '#6e4323' : '#4a2d18');
+          ctx.lineWidth = i === 0 ? 8 : 6.5;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(14, 0);
+          ctx.lineTo(w.r + 18, 0);
+          ctx.stroke();
+
+          // Gleaming brass tip on the top king spoke so rotation is unmistakable
+          ctx.fillStyle = i === 0 ? '#facc15' : '#855834';
+          ctx.beginPath();
+          ctx.arc(w.r + 18, 0, i === 0 ? 6.5 : 5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.restore();
+        }
+
+        // Main outer wooden rim
+        ctx.strokeStyle = dayFactor > 0.5 ? '#5c361c' : '#3a2212';
+        ctx.lineWidth = 14;
+        ctx.beginPath();
+        ctx.arc(0, 0, w.r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Subtle highlight bevel on wheel rim
+        ctx.strokeStyle = dayFactor > 0.5 ? 'rgba(255, 224, 178, 0.35)' : 'rgba(214, 178, 138, 0.2)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, 0, w.r - 3, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Center brass hub ring
+        const hubGrad = ctx.createRadialGradient(-4, -4, 2, 0, 0, 22);
+        hubGrad.addColorStop(0, '#fde68a');
+        hubGrad.addColorStop(0.55, '#b47b27');
+        hubGrad.addColorStop(1, '#5a3a10');
+        ctx.fillStyle = hubGrad;
+        ctx.beginPath();
+        ctx.arc(0, 0, 21, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      // ============================================================
+      // 10. MAIN ANIMATION LOOP
+      // ============================================================
+      function animate(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - lastFrame) / 1000));
+        lastFrame = now;
+        simTime += dt;
+
+        // Smooth continuous Auto-mode ambiance & sea intensity (no sudden snaps)
+        const targetDay = ambienceMode === 'auto'
+          ? 0.5 + 0.5 * Math.sin(simTime * 0.055 - 0.8)
+          : (ambienceMode === 'light' ? 1 : 0);
+        dayFactor = lerp(dayFactor, targetDay, Math.min(1, dt * 1.4));
+        syncThemeButtons();
+
+        const targetSea = seaMode === 'auto'
+          ? 0.36 + 0.34 * (0.5 + 0.5 * Math.sin(simTime * 0.09))
+          : (seaMode === 'rough' ? 0.9 : 0.16);
+        seaIntensity = lerp(seaIntensity, targetSea, Math.min(1, dt * 1.2));
+
+        // Steering wheel & arrow inputs
+        if (!isDraggingWheel) {
+          if (inputState.left) {
+            wheelTarget = clamp(wheelTarget - dt * 2.85, -Math.PI * 1.85, Math.PI * 1.85);
+          } else if (inputState.right) {
+            wheelTarget = clamp(wheelTarget + dt * 2.85, -Math.PI * 1.85, Math.PI * 1.85);
+          } else {
+            // Gently self-center rudder when released
+            wheelTarget = lerp(wheelTarget, 0, Math.min(1, dt * 0.55));
+          }
+        }
+        wheelAngle = lerp(wheelAngle, wheelTarget, Math.min(1, dt * 7.5));
+
+        const turnRate = (wheelAngle / (Math.PI * 1.4)) * 0.95; // rad/sec
+        heading = ((heading + (turnRate * 180 / Math.PI) * dt) % 360 + 360) % 360;
+        const headingRad = heading * (Math.PI / 180);
+        currentBank = lerp(currentBank, clamp(turnRate, -0.8, 0.8), Math.min(1, dt * 5));
+
+        // Throttle & speed
+        if (inputState.up) throttle = clamp(throttle + dt * 0.55, -0.25, 1.0);
+        if (inputState.down) throttle = clamp(throttle - dt * 0.55, -0.25, 1.0);
+        const targetSpeed = (throttle * 13.5) + (transferActive ? 4.5 : 0);
+        shipSpeed = lerp(shipSpeed, targetSpeed, Math.min(1, dt * 2.4));
+        travelDistance += shipSpeed * dt * 0.42;
+
+        // Multi-harmonic organic ship pitch and roll
+        deckRoll = (Math.sin(simTime * 0.82) * 0.018 + Math.sin(simTime * 1.71 + 0.8) * 0.009) * (0.65 + seaIntensity * 1.35);
+        deckPitch = (Math.sin(simTime * 1.05 + 0.4) * 0.5 + Math.cos(simTime * 0.62) * 0.35) * (0.4 + seaIntensity * 1.15);
+
+        // Update live telemetry HUD
+        hdgReadout.textContent = `HDG ${String(Math.round(heading)).padStart(3, '0')}°`;
+        spdReadout.textContent = `${shipSpeed.toFixed(1)} kn`;
+
+        // Update reactive Web Audio filters
+        if (audioCtx && audioCtx.state === 'running' && soundEnabled) {
+          const tNow = audioCtx.currentTime;
+          const swell = 0.5 + 0.5 * Math.sin(simTime * 0.85);
+          if (surfFilter && surfGain) {
+            surfFilter.frequency.setTargetAtTime(220 + swell * 220 + seaIntensity * 280, tNow, 0.15);
+            surfGain.gain.setTargetAtTime(0.22 + seaIntensity * 0.25 + swell * 0.08, tNow, 0.15);
+          }
+          if (windFilter && windGain) {
+            windFilter.frequency.setTargetAtTime(380 + Math.abs(shipSpeed) * 28 + Math.abs(turnRate) * 140 + seaIntensity * 260, tNow, 0.15);
+            windGain.gain.setTargetAtTime(0.06 + seaIntensity * 0.14 + clamp(Math.abs(shipSpeed) / 14, 0, 1) * 0.08, tNow, 0.15);
+          }
+          if (simTime > nextCreakTime && seaIntensity > 0.32) {
+            playWoodCreak();
+            nextCreakTime = simTime + 4.5 + Math.random() * (6.5 - seaIntensity * 3.5);
+          }
+        }
+
+        // Clear & draw scene with gentle horizon roll
+        const horizonY = vh * 0.47 + deckPitch * 14;
+        ctx.clearRect(0, 0, vw, vh);
+        ctx.save();
+        ctx.translate(vw * 0.5, vh * 0.5);
+        ctx.rotate(-deckRoll * 0.65 - currentBank * 0.025);
+        ctx.translate(-vw * 0.5, -vh * 0.5);
+
+        const { lightX } = drawSkyAndAtmosphere(horizonY, headingRad);
+        drawIslands(horizonY, headingRad);
+        drawOcean(horizonY, lightX, headingRad);
+        drawWakeAndSpray(horizonY, dt);
+        ctx.restore();
+
+        drawCurvedShipDeck(dt);
+        requestAnimationFrame(animate);
+      }
+
+      window.addEventListener('load', () => {
+        requestAnimationFrame(animate);
+      });
+      // Start immediately if load event already fired inside an embedded frame
+      if (document.readyState === 'complete') {
+        requestAnimationFrame(animate);
+      }
+    })();
+  </script>
+</body>
+</html>
