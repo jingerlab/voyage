@@ -1379,7 +1379,7 @@
 
         function bytesToBase64(bytes) {
           let bin = '';
-          const step = 0x8000;
+          const step = 0x2000;
           for (let i = 0; i < bytes.length; i += step) {
             const slice = bytes.subarray(i, i + step);
             bin += String.fromCharCode.apply(null, slice);
@@ -1442,7 +1442,8 @@
         const APP_SALT = new TextEncoder().encode('voyage-ocean-v1-salt');
         const SESSION_STORAGE_KEY = 'voyage_active_session';
         const HEARTBEAT_MS = 6000;
-        const STALE_TIMEOUT_MS = 16000;
+        const STALE_TIMEOUT_MS = 25000;
+        const TRANSFER_STALE_TIMEOUT_MS = 45000;
         const PEER_OPTIONS = {
           host: '0.peerjs.com',
           port: 443,
@@ -1482,6 +1483,9 @@
         let icePollTimer = null;
         let heartbeatTimer = null;
         let lastPongAt = 0;
+        let lastRawRecvAt = 0;
+        let lastTransferActivityAt = 0;
+        let transferInProgress = false;
         let autoRetryAttempt = 0;
         let sessionSeq = 0;
         let activeRoomCode = '';
@@ -1627,6 +1631,44 @@
           return JSON.parse(new TextDecoder().decode(plainBuf));
         }
 
+        // Single-layer encrypted binary chunk format: [idLen(1)][idUTF8][idx(4 BE)][rawBytes]
+        // Avoids double-base64 inflation so packets stay safely under the 16 KiB SCTP/JSON floor.
+        async function encryptBinaryChunk(id, idx, chunkBytes) {
+          if (!cryptoKey) throw new Error('Missing encryption key');
+          const idBytes = new TextEncoder().encode(String(id));
+          if (idBytes.length > 255) throw new Error('Transfer ID too long');
+          const plain = new Uint8Array(1 + idBytes.length + 4 + chunkBytes.length);
+          plain[0] = idBytes.length;
+          plain.set(idBytes, 1);
+          const view = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
+          view.setUint32(1 + idBytes.length, idx >>> 0, false);
+          plain.set(chunkBytes, 1 + idBytes.length + 4);
+          const iv = new Uint8Array(12);
+          crypto.getRandomValues(iv);
+          const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, cryptoKey, plain);
+          return {
+            b: 1,
+            iv: VoyageUtils.bytesToBase64(iv),
+            ct: VoyageUtils.bytesToBase64(new Uint8Array(cipherBuf))
+          };
+        }
+
+        async function decryptBinaryChunk(packet) {
+          if (!cryptoKey) throw new Error('Missing encryption key');
+          const iv = VoyageUtils.base64ToBytes(packet.iv);
+          const ct = VoyageUtils.base64ToBytes(packet.ct);
+          const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, cryptoKey, ct);
+          const plain = new Uint8Array(plainBuf);
+          if (plain.length < 6) throw new Error('Malformed chunk');
+          const idLen = plain[0];
+          const headerLen = 1 + idLen + 4;
+          if (plain.length < headerLen) throw new Error('Truncated chunk header');
+          const id = new TextDecoder().decode(plain.subarray(1, 1 + idLen));
+          const view = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
+          const idx = view.getUint32(1 + idLen, false);
+          return { t: 'file-chunk', id, idx, data: plain.slice(headerLen) };
+        }
+
         function isWebSocketBlockedError(err) {
           if (!err) return false;
           const name = (err && err.name) || '';
@@ -1676,6 +1718,10 @@
           return c.dataChannel || c._dc || null;
         }
 
+        function getPeerBufferSize(c) {
+          return c && typeof c.bufferSize === 'number' ? c.bufferSize : 0;
+        }
+
         function isChannelOpen(c) {
           if (!c) return false;
           const dc = getDataChannel(c);
@@ -1700,12 +1746,18 @@
             lastSendError = 'Connection is not ready';
             return false;
           }
+          const dc = getDataChannel(conn);
+          if (dc && typeof dc.readyState === 'string' && dc.readyState !== 'open') {
+            lastSendError = `DataChannel ${dc.readyState}`;
+            return false;
+          }
           try {
             conn.send(packet);
             lastSendError = '';
             return true;
           } catch (err) {
-            lastSendError = (err && (err.message || err.name)) || 'Send failed';
+            const name = err && err.name ? `${err.name}: ` : '';
+            lastSendError = `${name}${(err && err.message) || 'Send failed'}`;
             console.warn('Voyage send failed:', err);
             return false;
           }
@@ -1715,21 +1767,22 @@
           return lastSendError;
         }
 
-        // Size raw file chunks so double-base64 + AES-GCM JSON stays under the negotiated SCTP limit
+        // Keep WebRTC PeerJS JSON packets strictly under the universal 16 KiB SCTP limit.
+        // With single-layer encryption, 9 KiB raw -> ~12.4 KiB serialized JSON wire packet.
         function getRecommendedChunkSize() {
           if (sandboxFallbackMode) return 48 * 1024;
           const sctpMax = conn && conn.peerConnection && conn.peerConnection.sctp
             ? conn.peerConnection.sctp.maxMessageSize
             : 0;
-          if (typeof sctpMax === 'number' && sctpMax >= 65536) {
-            return 24 * 1024; // ~43.8 KB serialized JSON packet
+          if (typeof sctpMax === 'number' && sctpMax > 0 && sctpMax < 16384) {
+            const safeRaw = Math.floor(((Math.max(4096, sctpMax - 1024) - 256) * 3) / 4);
+            return VoyageUtils.clamp(safeRaw, 1024, 9 * 1024);
           }
-          if (typeof sctpMax === 'number' && sctpMax > 0) {
-            const safePacket = Math.max(4096, sctpMax - 2048);
-            const raw = Math.floor(((safePacket - 512) * 9) / 16);
-            return VoyageUtils.clamp(Math.floor(raw / 3) * 3, 1536, 24 * 1024);
-          }
-          return 8 * 1024; // ~14.7 KB serialized JSON packet (safe under 16 KB universal SCTP floor)
+          return 9 * 1024;
+        }
+
+        function noteTransferActivity() {
+          lastTransferActivityAt = Date.now();
         }
 
         async function sendControlFrame(targetConn, payload) {
@@ -1786,7 +1839,15 @@
               clearInterval(heartbeatTimer);
               return;
             }
-            if (lastPongAt && Date.now() - lastPongAt > STALE_TIMEOUT_MS) {
+            const dc = getDataChannel(c);
+            const now = Date.now();
+            const lastActive = Math.max(
+              lastPongAt || 0,
+              lastRawRecvAt || 0,
+              transferInProgress ? (lastTransferActivityAt || 0) : 0
+            );
+            const timeoutMs = transferInProgress ? TRANSFER_STALE_TIMEOUT_MS : STALE_TIMEOUT_MS;
+            if (lastActive && now - lastActive > timeoutMs) {
               connReady = false;
               clearInterval(heartbeatTimer);
               emitState({ state: 'waiting', label: 'Reconnecting...', subText: 'Link timed out — reconnecting...' });
@@ -1795,7 +1856,9 @@
               scheduleAutoRetry();
               return;
             }
-            if (isChannelOpen(c)) {
+            // Avoid piling pings behind a saturated send buffer during active file uploads
+            const queuedBytes = dc ? (dc.bufferedAmount || 0) : 0;
+            if (isChannelOpen(c) && queuedBytes < 64 * 1024 && getPeerBufferSize(c) === 0) {
               sendControlFrame(c, { t: 'ping' });
             }
           }, HEARTBEAT_MS);
@@ -1985,7 +2048,7 @@
               try {
                 currentPeer.reconnect();
               } catch (err) {
-                scheduleAutoRetry();
+                if (!isConnReady()) scheduleAutoRetry();
               }
             }, 900);
           });
@@ -2191,6 +2254,12 @@
             pausedByHost = false;
             autoRetryAttempt = 0;
             lastPongAt = Date.now();
+            lastRawRecvAt = lastPongAt;
+            lastTransferActivityAt = lastPongAt;
+            const dc = getDataChannel(c);
+            if (dc && 'bufferedAmountLowThreshold' in dc) {
+              try { dc.bufferedAmountLowThreshold = 32 * 1024; } catch (err) {}
+            }
             clearTimeout(signalTimer);
             clearTimeout(connectWatchTimer);
             clearTimeout(retryTimer);
@@ -2256,6 +2325,11 @@
 
           c.on('error', (err) => {
             if (conn !== c || c.__voyageStage === 'closed') return;
+            // Do not tear down a healthy open DataChannel on soft/transient PeerJS warnings
+            if (isChannelOpen(c) && connReady) {
+              console.warn('Voyage non-fatal data channel warning:', err);
+              return;
+            }
             connReady = false;
             awaitingApproval = false;
             clearTimeout(connectWatchTimer);
@@ -2269,6 +2343,26 @@
 
           c.on('data', (packet) => {
             if (conn !== c || c.__voyageStage === 'closed' || !packet || !packet.iv || !packet.ct) return;
+            // Update liveness immediately upon packet arrival, before decryptQueue finishes
+            lastRawRecvAt = Date.now();
+            if (packet.b === 1) {
+              decryptQueue = decryptQueue.then(async () => {
+                if (conn !== c || c.__voyageStage === 'closed' || awaitingApproval) return;
+                try {
+                  const payload = await decryptBinaryChunk(packet);
+                  lastPongAt = Date.now();
+                  lastTransferActivityAt = lastPongAt;
+                  VoyageEvents.emit('connection:message', {
+                    payload,
+                    roomId: c.__voyageRoomId !== undefined ? c.__voyageRoomId : (activeRoomId || ''),
+                    reply: (frame) => sendControlFrame(c, frame)
+                  });
+                } catch (err) {
+                  console.warn('Voyage chunk decrypt error:', err);
+                }
+              });
+              return;
+            }
             decryptQueue = decryptQueue.then(async () => {
               if (conn !== c || c.__voyageStage === 'closed') return;
               try {
@@ -2416,6 +2510,18 @@
                 });
                 return;
               }
+              // Keep direct P2P data channel alive during PeerServer signaling glitches
+              if (isConnReady()) {
+                if (!currentPeer.destroyed && currentPeer.disconnected) {
+                  clearTimeout(reconnectTimer);
+                  reconnectTimer = setTimeout(() => {
+                    if (peer === currentPeer && !currentPeer.destroyed && currentPeer.disconnected) {
+                      try { currentPeer.reconnect(); } catch (reErr) {}
+                    }
+                  }, 2000);
+                }
+                return;
+              }
               if (err && err.type === 'network') {
                 emitState({ state: 'waiting', label: 'Reconnecting...', subText: 'Network issue — retrying...' });
                 scheduleAutoRetry();
@@ -2539,6 +2645,18 @@
                 scheduleAutoRetry();
                 return;
               }
+              // Keep direct P2P data channel alive during PeerServer signaling glitches
+              if (isConnReady()) {
+                if (!currentPeer.destroyed && currentPeer.disconnected) {
+                  clearTimeout(reconnectTimer);
+                  reconnectTimer = setTimeout(() => {
+                    if (peer === currentPeer && !currentPeer.destroyed && currentPeer.disconnected) {
+                      try { currentPeer.reconnect(); } catch (reErr) {}
+                    }
+                  }, 2000);
+                }
+                return;
+              }
               if (err && err.type === 'network') {
                 emitState({ state: 'waiting', label: 'Reconnecting...', subText: 'Network issue — retrying...' });
                 scheduleAutoRetry();
@@ -2630,16 +2748,62 @@
           return safeSendPacket(packet);
         }
 
+        async function sendEncryptedFileChunk(id, idx, chunkBytes) {
+          if (!isConnReady() || !cryptoKey) {
+            lastSendError = 'Connection is not ready';
+            return false;
+          }
+          const packet = await encryptBinaryChunk(id, idx, chunkBytes);
+          const ok = safeSendPacket(packet);
+          if (ok) noteTransferActivity();
+          return ok;
+        }
+
+        // True backpressure: wait until both SCTP buffer and PeerJS queue drain,
+        // resetting the stall timer whenever real bytes move so slow mobile uploads finish cleanly.
         async function waitForBufferDrain() {
-          const dc = getDataChannel(conn);
-          if (!dc) return;
+          const c = conn;
+          const dc = getDataChannel(c);
+          if (!c) return;
           const highWater = 128 * 1024;
           const lowWater = 64 * 1024;
-          let waited = 0;
-          while (dc.readyState === 'open' && dc.bufferedAmount > highWater && waited < 600) {
-            await new Promise((r) => setTimeout(r, 25));
-            waited += 1;
-            if (dc.bufferedAmount <= lowWater) break;
+          if ((!dc || dc.bufferedAmount <= highWater) && getPeerBufferSize(c) === 0) return;
+
+          let lastBuffered = dc ? dc.bufferedAmount : 0;
+          let lastPeerQueued = getPeerBufferSize(c);
+          let lastDrainAt = Date.now();
+
+          while (conn === c && isConnReady()) {
+            const curBuffered = dc ? dc.bufferedAmount : 0;
+            const curPeerQueued = getPeerBufferSize(c);
+            if (curBuffered <= lowWater && curPeerQueued === 0) return;
+            if (curBuffered < lastBuffered || curPeerQueued < lastPeerQueued) {
+              lastBuffered = curBuffered;
+              lastPeerQueued = curPeerQueued;
+              lastDrainAt = Date.now();
+              noteTransferActivity();
+            } else if (Date.now() - lastDrainAt > 20000) {
+              throw new Error('Send buffer stalled');
+            }
+            await new Promise((resolve) => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                if (dc && typeof dc.removeEventListener === 'function') {
+                  dc.removeEventListener('bufferedamountlow', finish);
+                }
+                resolve();
+              };
+              const timer = setTimeout(finish, 30);
+              if (dc && typeof dc.addEventListener === 'function') {
+                dc.addEventListener('bufferedamountlow', finish, { once: true });
+              }
+            });
+          }
+          if (!isConnReady()) {
+            throw new Error('Connection closed');
           }
         }
 
@@ -2698,6 +2862,10 @@
             if (document.visibilityState === 'visible') wakeReconnect();
           });
           window.addEventListener('online', wakeReconnect);
+          VoyageEvents.on('chat:transfer', ({ active }) => {
+            transferInProgress = Boolean(active);
+            if (active) noteTransferActivity();
+          });
 
           // Auto-connect from QR link (?code=CODE) or seamlessly resume the last paired session
           try {
@@ -2729,9 +2897,11 @@
           requestDisconnect,
           performDisconnect,
           sendEncrypted,
+          sendEncryptedFileChunk,
           getLastSendError,
           getRecommendedChunkSize,
           waitForBufferDrain,
+          noteTransferActivity,
           keepCurrentPeer,
           switchToPendingPeer,
           wakeReconnect,
@@ -2752,7 +2922,9 @@
         const VALID_RETENTIONS = ['0', '1', '7', '30'];
         const DAY_MS = 24 * 60 * 60 * 1000;
         const PRUNE_INTERVAL_MS = 15 * 60 * 1000;
-        const FALLBACK_CHUNK_SIZE = 8 * 1024;
+        const FALLBACK_CHUNK_SIZE = 9 * 1024;
+        const ACK_EVERY = 8;
+        const WINDOW_CHUNKS = 24;
 
         let db = null;
         let vaultScope = 'room'; // 'room' | 'all'
@@ -2760,8 +2932,11 @@
         let loadedHistoryRoomId = null;
         let historyLoadSeq = 0;
         let transferResetTimer = null;
+        let lastProgressUiAt = 0;
 
         const incomingFiles = {};
+        const fileSendStates = new Map();
+        const fileCompleteWaiters = new Map();
         const pendingMessages = [];
         const msgStatusEls = new Map();
 
@@ -2804,21 +2979,33 @@
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
-            setTimeout(() => URL.revokeObjectURL(url), 1500);
+            setTimeout(() => URL.revokeObjectURL(url), 4000);
           } catch (err) {
-            toast('Download failed');
+            toast('Could not save file');
           }
         }
 
         function setEmptyChatPlaceholder() {
-          const roomId = VoyageConnection.getState().roomId || '';
-          chatBox.innerHTML = roomId
-            ? '<div class="muted" style="font-size:11.5px;text-align:center;margin:auto;">No notes or files in this room yet.</div>'
-            : '<div class="muted" style="font-size:11.5px;text-align:center;margin:auto;">Connect two devices to exchange encrypted notes, links, and files.</div>';
+          chatBox.innerHTML = '<div class="muted" style="font-size:11.5px;text-align:center;margin:auto;">Connect two devices to exchange encrypted notes, links, and files.</div>';
+        }
+
+        function abortActiveTransfers(reason = 'Connection closed') {
+          fileSendStates.forEach((state) => {
+            state.aborted = true;
+            state.abortReason = reason;
+            if (state.wake) state.wake();
+          });
+          fileSendStates.clear();
+          fileCompleteWaiters.forEach((waiter) => {
+            clearTimeout(waiter.timer);
+            waiter.reject(new Error(reason));
+          });
+          fileCompleteWaiters.clear();
         }
 
         function resetChatUI() {
           msgStatusEls.clear();
+          abortActiveTransfers('Room cleared');
           Object.keys(incomingFiles).forEach((k) => delete incomingFiles[k]);
           VoyageEvents.emit('chat:deck-clear', {});
           setEmptyChatPlaceholder();
@@ -2880,14 +3067,18 @@
           chatBox.scrollTop = chatBox.scrollHeight;
         }
 
-        function setTransferProgress(ratio, labelText, active = true) {
+        function setTransferProgress(ratio, labelText, active = true, force = false) {
           clearTimeout(transferResetTimer);
           const progress = VoyageUtils.clamp(ratio, 0, 1);
-          progressBar.style.display = 'block';
-          progressText.style.display = 'block';
-          progressFill.style.width = `${Math.round(progress * 100)}%`;
-          progressText.textContent = labelText;
-          VoyageEvents.emit('chat:transfer', { active, progress });
+          const now = performance.now();
+          if (force || !active || progress <= 0.02 || progress >= 1 || now - lastProgressUiAt >= 100) {
+            lastProgressUiAt = now;
+            progressBar.style.display = 'block';
+            progressText.style.display = 'block';
+            progressFill.style.width = `${Math.round(progress * 100)}%`;
+            progressText.textContent = labelText;
+            VoyageEvents.emit('chat:transfer', { active, progress });
+          }
 
           if (!active || ratio >= 1) {
             transferResetTimer = setTimeout(() => {
@@ -3100,12 +3291,12 @@
                   if (!itemRoom) {
                     tag.className = 'vault-room-tag';
                     tag.textContent = 'Legacy';
-                  } else if (scopedRoomId && itemRoom === scopedRoomId) {
+                  } else if (itemRoom === scopedRoomId) {
                     tag.className = 'vault-room-tag current';
-                    tag.textContent = 'Room';
+                    tag.textContent = 'This room';
                   } else {
                     tag.className = 'vault-room-tag';
-                    tag.textContent = 'Other';
+                    tag.textContent = itemRoom.slice(0, 4).toUpperCase();
                   }
                   row.appendChild(tag);
                 }
@@ -3113,47 +3304,43 @@
                 if (retentionDays > 0 && typeof item.ts === 'number') {
                   const exp = document.createElement('span');
                   exp.className = 'vault-expiry';
-                  exp.textContent = formatRemaining(item.ts + retentionDays * DAY_MS - now);
+                  exp.textContent = formatRemaining((item.ts + retentionDays * DAY_MS) - now);
                   row.appendChild(exp);
                 }
 
-                const btn = document.createElement('button');
-                btn.className = 'ctrl-btn';
-                btn.type = 'button';
-                btn.style.padding = '4px 8px';
-                btn.style.fontSize = '10.5px';
-                btn.style.flexShrink = '0';
+                const act = document.createElement('button');
+                act.className = 'msg-action';
+                act.type = 'button';
                 if (item.kind === 'file' && item.blob) {
-                  btn.textContent = 'Save';
-                  btn.addEventListener('click', () => downloadBlob(item.blob, item.name));
+                  act.textContent = 'Save';
+                  act.addEventListener('click', () => downloadBlob(item.blob, item.name));
                 } else {
-                  btn.textContent = 'Copy';
-                  btn.addEventListener('click', () => VoyageUtils.copyText(item.text || '', 'Note copied'));
+                  act.textContent = 'Copy';
+                  act.addEventListener('click', () => VoyageUtils.copyText(item.text || '', 'Note copied'));
                 }
-                row.appendChild(btn);
-
+                row.appendChild(act);
                 vaultListEl.appendChild(row);
               });
             };
           } catch (err) {}
         }
 
-        function wipeVaultScope(clearAllRooms) {
-          const targetRoomId = VoyageConnection.getState().roomId || '';
+        function clearHistory(clearAllRooms = false) {
+          const currentRoomId = VoyageConnection.getState().roomId || '';
           if (clearAllRooms) {
             pendingMessages.length = 0;
+            resetChatUI();
           } else {
             for (let i = pendingMessages.length - 1; i >= 0; i--) {
-              if ((pendingMessages[i].roomId || '') === targetRoomId) {
+              if ((pendingMessages[i].roomId || '') === currentRoomId) {
                 pendingMessages.splice(i, 1);
               }
             }
+            resetChatUI();
           }
-          resetChatUI();
-
           if (!db) {
             renderVault();
-            toast('History cleared');
+            toast(clearAllRooms ? 'All history cleared' : 'History cleared');
             return;
           }
           try {
@@ -3167,15 +3354,15 @@
                 const cursor = e.target.result;
                 if (!cursor) return;
                 const rec = cursor.value;
-                if (((rec && rec.roomId) || '') === targetRoomId) cursor.delete();
+                if (((rec && rec.roomId) || '') === currentRoomId) {
+                  cursor.delete();
+                }
                 cursor.continue();
               };
             }
             tx.oncomplete = () => {
               renderVault();
-              toast(clearAllRooms
-                ? 'Cleared all saved rooms'
-                : (targetRoomId ? "Cleared this room's history" : 'Cleared local history'));
+              toast(clearAllRooms ? 'All history cleared' : 'History cleared');
             };
             tx.onerror = () => {
               renderVault();
@@ -3183,50 +3370,129 @@
             };
           } catch (err) {
             renderVault();
-            toast('History cleared');
+            toast('Could not clear vault');
           }
         }
 
         function requestClearHistory() {
           if (vaultScope === 'all') {
             VoyageEvents.emit('ui:confirm', {
-              title: 'Clear all saved rooms?',
-              message: 'You are viewing All saved. This deletes saved messages and files from every room on this device.',
+              title: 'Clear all saved history?',
+              message: 'This deletes saved messages, files, and deck cargo across every room in your browser Vault.',
               confirmText: 'Clear All',
               cancelText: 'Cancel',
               danger: true,
-              onConfirm: () => wipeVaultScope(true)
+              onConfirm: () => clearHistory(true)
             });
             return;
           }
-          wipeVaultScope(false);
+          clearHistory(false);
         }
 
         async function flushPendingMessages() {
           const st = VoyageConnection.getState();
-          if (!pendingMessages.length || !st.connected || !st.hasKey) return;
-          const currentRoomId = st.roomId || '';
-          const deferred = [];
-          while (pendingMessages.length && VoyageConnection.getState().connected) {
-            const item = pendingMessages.shift();
-            if ((item.roomId || '') !== currentRoomId) {
-              deferred.push(item);
-              continue;
-            }
+          if (!st.connected || !pendingMessages.length) return;
+          const activeRoom = st.roomId || '';
+          const queueSnapshot = pendingMessages.slice();
+          for (let i = 0; i < queueSnapshot.length; i++) {
+            const item = queueSnapshot[i];
+            if ((item.roomId || '') !== activeRoom) continue;
+            if (!VoyageConnection.getState().connected) break;
             try {
               const sent = await VoyageConnection.sendEncrypted({ t: 'msg', id: item.id, text: item.text });
-              if (!sent) {
-                pendingMessages.unshift(item);
-                break;
-              }
+              if (!sent) break;
+              const idx = pendingMessages.findIndex((p) => p.id === item.id);
+              if (idx !== -1) pendingMessages.splice(idx, 1);
               setMsgStatus(item.id, 'Sent ✓');
-              saveToVault({ kind: 'msg', dir: 'out', text: item.text, roomId: currentRoomId });
+              saveToVault({ kind: 'msg', dir: 'out', text: item.text, roomId: item.roomId });
               VoyageEvents.emit('chat:parcel-add', { id: item.id, kind: 'msg', dir: 'out', text: item.text });
             } catch (err) {
               setMsgStatus(item.id, 'Failed');
+              break;
             }
           }
-          if (deferred.length) pendingMessages.unshift(...deferred);
+        }
+
+        function waitForWindowSlot(state, maxInFlight, nextIdx) {
+          return new Promise((resolve, reject) => {
+            const check = () => {
+              if (state.aborted) {
+                reject(new Error(state.abortReason || 'Connection closed'));
+                return true;
+              }
+              if (!VoyageConnection.getState().connected) {
+                reject(new Error('Connection closed'));
+                return true;
+              }
+              if (nextIdx - state.lastAckedIdx <= maxInFlight) {
+                resolve();
+                return true;
+              }
+              return false;
+            };
+            if (check()) return;
+
+            const wake = () => {
+              if (check()) {
+                clearInterval(timer);
+                if (state.wake === wake) state.wake = null;
+              }
+            };
+            const timer = setInterval(() => {
+              if (check()) {
+                clearInterval(timer);
+                if (state.wake === wake) state.wake = null;
+                return;
+              }
+              if (Date.now() - state.lastAckAt > 30000) {
+                clearInterval(timer);
+                if (state.wake === wake) state.wake = null;
+                reject(new Error('Receiver stopped responding'));
+              }
+            }, 100);
+            state.wake = wake;
+          });
+        }
+
+        function registerFileCompleteWaiter(id, timeoutMs = 30000) {
+          return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              if (fileCompleteWaiters.has(id)) {
+                fileCompleteWaiters.delete(id);
+                reject(new Error('Verification timed out'));
+              }
+            }, timeoutMs);
+            fileCompleteWaiters.set(id, { resolve, reject, timer });
+          });
+        }
+
+        function cancelFileCompleteWaiter(id) {
+          const waiter = fileCompleteWaiters.get(id);
+          if (!waiter) return;
+          clearTimeout(waiter.timer);
+          fileCompleteWaiters.delete(id);
+        }
+
+        function waitForConnectionReady(timeoutMs = 5000) {
+          const initial = VoyageConnection.getState();
+          if (initial.connected) return Promise.resolve(true);
+          if (!initial.roomCode || !initial.hasKey || initial.pausedByHost || initial.awaitingApproval) {
+            return Promise.resolve(false);
+          }
+          VoyageConnection.wakeReconnect();
+          return new Promise((resolve) => {
+            const started = Date.now();
+            const timer = setInterval(() => {
+              const st = VoyageConnection.getState();
+              if (st.connected) {
+                clearInterval(timer);
+                resolve(true);
+              } else if (!st.roomCode || st.pausedByHost || st.awaitingApproval || Date.now() - started >= timeoutMs) {
+                clearInterval(timer);
+                resolve(false);
+              }
+            }, 150);
+          });
         }
 
         function handleIncomingAppMessage({ payload, roomId, reply }) {
@@ -3234,6 +3500,29 @@
 
           if (payload.t === 'msg-ack' && payload.id) {
             setMsgStatus(payload.id, 'Delivered ✓✓');
+            return;
+          }
+
+          if (payload.t === 'file-ack' && payload.id) {
+            const state = fileSendStates.get(payload.id);
+            if (!state) return;
+            const acked = typeof payload.receivedCount === 'number'
+              ? payload.receivedCount - 1
+              : (typeof payload.idx === 'number' ? payload.idx : -1);
+            state.lastAckedIdx = Math.max(state.lastAckedIdx, acked);
+            state.lastAckAt = Date.now();
+            VoyageConnection.noteTransferActivity();
+            if (state.wake) state.wake();
+            return;
+          }
+
+          if (payload.t === 'file-complete' && payload.id) {
+            const waiter = fileCompleteWaiters.get(payload.id);
+            if (!waiter) return;
+            clearTimeout(waiter.timer);
+            fileCompleteWaiters.delete(payload.id);
+            if (payload.ok) waiter.resolve();
+            else waiter.reject(new Error(payload.reason || 'Transfer incomplete'));
             return;
           }
 
@@ -3249,27 +3538,47 @@
           }
 
           if (payload.t === 'file-meta') {
+            const totalChunks = Math.max(1, Number(payload.totalChunks) || 1);
+            const ackEvery = Math.max(1, Number(payload.ackEvery) || ACK_EVERY);
             incomingFiles[payload.id] = {
               name: payload.name,
               type: payload.mime || 'application/octet-stream',
               size: payload.size,
-              totalChunks: payload.totalChunks,
+              totalChunks,
+              ackEvery,
               roomId,
-              chunks: [],
+              chunks: new Array(totalChunks),
+              receivedCount: 0,
               receivedBytes: 0,
               startTs: performance.now()
             };
-            setTransferProgress(0.02, `Receiving ${payload.name} (0%)`, true);
+            lastProgressUiAt = 0;
+            VoyageConnection.noteTransferActivity();
+            setTransferProgress(0.02, `Receiving ${payload.name} (0%)`, true, true);
+            if (typeof reply === 'function') {
+              reply({ t: 'file-ack', id: payload.id, idx: -1, receivedCount: 0 });
+            }
             return;
           }
 
           if (payload.t === 'file-chunk') {
             const entry = incomingFiles[payload.id];
             if (!entry) return;
-            const bytes = VoyageUtils.base64ToBytes(payload.data);
-            entry.chunks[payload.idx] = bytes;
-            entry.receivedBytes += bytes.length;
-            const ratio = entry.size > 0 ? entry.receivedBytes / entry.size : 1;
+            const bytes = payload.data instanceof Uint8Array
+              ? payload.data
+              : VoyageUtils.base64ToBytes(payload.data);
+            if (entry.chunks[payload.idx] === undefined) {
+              entry.chunks[payload.idx] = bytes;
+              entry.receivedCount += 1;
+              entry.receivedBytes += bytes.length;
+            }
+            VoyageConnection.noteTransferActivity();
+            if (typeof reply === 'function' && (payload.idx === 0 || entry.receivedCount % entry.ackEvery === 0 || entry.receivedCount >= entry.totalChunks)) {
+              reply({ t: 'file-ack', id: payload.id, idx: payload.idx, receivedCount: entry.receivedCount });
+            }
+            const ratio = entry.size > 0
+              ? entry.receivedBytes / entry.size
+              : entry.receivedCount / entry.totalChunks;
             const elapsed = Math.max(0.05, (performance.now() - entry.startTs) / 1000);
             const rate = VoyageUtils.formatBytes(entry.receivedBytes / elapsed) + '/s';
             setTransferProgress(ratio, `Receiving ${entry.name} · ${Math.round(ratio * 100)}% (${rate})`, true);
@@ -3282,15 +3591,21 @@
             delete incomingFiles[payload.id];
             for (let i = 0; i < entry.totalChunks; i++) {
               if (entry.chunks[i] === undefined) {
-                setTransferProgress(0, `Incomplete file: ${entry.name}`, false);
+                setTransferProgress(0, `Incomplete file: ${entry.name}`, false, true);
                 toast(`Transfer interrupted for ${entry.name}`);
+                if (typeof reply === 'function') {
+                  reply({ t: 'file-complete', id: payload.id, ok: false, reason: 'Missing chunks' });
+                }
                 return;
               }
             }
             const blob = new Blob(entry.chunks, { type: entry.type });
             addChatMessage({ dir: 'in', fileBlob: blob, fileName: entry.name, fileSize: entry.size });
             saveToVault({ kind: 'file', dir: 'in', name: entry.name, size: entry.size, blob, roomId: entry.roomId });
-            setTransferProgress(1, `Arrived: ${entry.name}`, true);
+            setTransferProgress(1, `Arrived: ${entry.name}`, true, true);
+            if (typeof reply === 'function') {
+              reply({ t: 'file-complete', id: payload.id, ok: true });
+            }
             VoyageEvents.emit('chat:parcel-add', {
               id: payload.id,
               kind: 'file',
@@ -3358,10 +3673,20 @@
             });
             return;
           }
+          // Mobile browsers briefly suspend connections while the OS file picker is open
           if (!st.connected) {
-            toast(st.awaitingApproval ? 'Waiting for host approval to send files' : 'Reconnecting — wait until paired to send files');
-            if (!st.pausedByHost && !st.awaitingApproval) VoyageConnection.wakeReconnect();
-            return;
+            if (st.awaitingApproval) {
+              toast('Waiting for host approval to send files');
+              return;
+            }
+            if (!st.pausedByHost) {
+              toast('Reconnecting to send file...');
+            }
+            const ready = await waitForConnectionReady(5000);
+            if (!ready) {
+              toast('Reconnecting — wait until paired to send files');
+              return;
+            }
           }
           for (const file of files) {
             await sendSingleFile(file);
@@ -3374,46 +3699,67 @@
           const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
           const startTs = performance.now();
           const fileRoomId = VoyageConnection.getState().roomId || '';
+          const sendState = {
+            lastAckedIdx: -1,
+            lastAckAt: Date.now(),
+            aborted: false,
+            abortReason: '',
+            wake: null
+          };
+          fileSendStates.set(id, sendState);
+          lastProgressUiAt = 0;
 
           try {
-            setTransferProgress(0.01, `Loading ${file.name}...`, true);
+            setTransferProgress(0.01, `Loading ${file.name}...`, true, true);
             const metaOk = await VoyageConnection.sendEncrypted({
               t: 'file-meta',
               id,
               name: file.name,
               mime: file.type || 'application/octet-stream',
               size: file.size,
-              totalChunks
+              totalChunks,
+              ackEvery: ACK_EVERY
             });
             if (!metaOk) throw new Error(VoyageConnection.getLastSendError() || 'Link lost');
 
             for (let idx = 0; idx < totalChunks; idx++) {
+              await waitForWindowSlot(sendState, WINDOW_CHUNKS, idx);
               await VoyageConnection.waitForBufferDrain();
               const start = idx * chunkSize;
               const end = Math.min(file.size, start + chunkSize);
               const buf = await file.slice(start, end).arrayBuffer();
-              const chunkOk = await VoyageConnection.sendEncrypted({
-                t: 'file-chunk',
-                id,
-                idx,
-                data: VoyageUtils.bytesToBase64(new Uint8Array(buf))
-              });
+              const chunkBytes = new Uint8Array(buf);
+
+              let chunkOk = false;
+              for (let attempt = 0; attempt < 3; attempt++) {
+                if (sendState.aborted || !VoyageConnection.getState().connected) {
+                  throw new Error(sendState.abortReason || 'Connection closed');
+                }
+                chunkOk = await VoyageConnection.sendEncryptedFileChunk(id, idx, chunkBytes);
+                if (chunkOk) break;
+                await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+                await VoyageConnection.waitForBufferDrain();
+              }
               if (!chunkOk) throw new Error(VoyageConnection.getLastSendError() || 'Link lost');
+
               const ratio = file.size > 0 ? end / file.size : 1;
               const elapsed = Math.max(0.05, (performance.now() - startTs) / 1000);
               const rate = VoyageUtils.formatBytes(end / elapsed) + '/s';
               setTransferProgress(ratio, `Shipping ${file.name} · ${Math.round(ratio * 100)}% (${rate})`, true);
-              if (idx % 6 === 5) {
-                await new Promise((r) => setTimeout(r, 4));
-              }
             }
 
+            setTransferProgress(0.99, `Verifying ${file.name}...`, true, true);
+            const completePromise = registerFileCompleteWaiter(id, 30000);
             const doneOk = await VoyageConnection.sendEncrypted({ t: 'file-done', id });
-            if (!doneOk) throw new Error(VoyageConnection.getLastSendError() || 'Link lost');
+            if (!doneOk) {
+              cancelFileCompleteWaiter(id);
+              throw new Error(VoyageConnection.getLastSendError() || 'Link lost');
+            }
+            await completePromise;
 
             addChatMessage({ dir: 'out', fileBlob: file, fileName: file.name, fileSize: file.size });
             saveToVault({ kind: 'file', dir: 'out', name: file.name, size: file.size, blob: file, roomId: fileRoomId });
-            setTransferProgress(1, `Delivered: ${file.name}`, true);
+            setTransferProgress(1, `Delivered: ${file.name}`, true, true);
             VoyageEvents.emit('chat:parcel-add', {
               id,
               kind: 'file',
@@ -3424,9 +3770,12 @@
             });
             VoyageEvents.emit('chat:sent-file', { name: file.name });
           } catch (err) {
+            cancelFileCompleteWaiter(id);
             const reason = (err && err.message) ? err.message : 'Transfer failed';
-            setTransferProgress(0, `Transfer failed (${reason})`, false);
+            setTransferProgress(0, `Transfer failed (${reason})`, false, true);
             toast(`Failed to send ${file.name}: ${reason}`);
+          } finally {
+            fileSendStates.delete(id);
           }
         }
 
@@ -3519,6 +3868,8 @@
           VoyageEvents.on('connection:message', handleIncomingAppMessage);
           VoyageEvents.on('connection:disconnect', () => {
             clearTimeout(transferResetTimer);
+            abortActiveTransfers('Disconnected');
+            Object.keys(incomingFiles).forEach((k) => delete incomingFiles[k]);
             progressBar.style.display = 'none';
             progressText.style.display = 'none';
             VoyageEvents.emit('chat:transfer', { active: false, progress: 0 });
