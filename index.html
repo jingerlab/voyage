@@ -1210,11 +1210,11 @@
         <input type="text" class="input-box" id="chatInput" placeholder="Write a note or link (Enter)..." autocomplete="off" />
         <button class="btn-primary" id="sendMsgBtn" type="button">Send</button>
       </div>
-
-      <div class="drop-zone" id="dropZone">
+      <div class="drop-zone" id="dropZone" role="button" tabindex="0">
         Drop files here or click to load cargo
-        <input type="file" id="fileInput" multiple hidden />
       </div>
+      <!-- Keep file input outside dropZone so synthetic .click() cannot bubble recursively -->
+      <input type="file" id="fileInput" multiple hidden />
       <div class="progress-bar" id="progressBar"><div class="progress-fill" id="progressFill"></div></div>
       <div class="progress-text" id="progressText"></div>
     </div>
@@ -1501,9 +1501,10 @@
         let pausedByHost = false;
         let awaitingApproval = false;
         let awaitingWaitTimer = null;
+        let lastSendError = '';
 
         // UI state snapshot broadcast on every connection status change
-        let viewState = {
+        const uiState = {
           state: 'offline',
           label: 'Voyage · Local Deck',
           subText: 'Click code to copy',
@@ -1514,46 +1515,102 @@
         };
 
         function emitState(patch = {}) {
-          viewState = { ...viewState, ...patch };
-          VoyageEvents.emit('connection:state', { ...viewState });
+          Object.assign(uiState, patch);
+          VoyageEvents.emit('connection:state', { ...uiState });
         }
 
         function toast(message, onClick = null) {
           VoyageEvents.emit('ui:toast', { message, onClick });
         }
 
-        // Hash the room code with SHA-256 so signaling servers and Vault records never store the raw code
-        async function deriveRoomId(code) {
-          const digest = await crypto.subtle.digest(
-            'SHA-256',
-            new TextEncoder().encode(`voyage-room:${code.trim().toUpperCase()}`)
-          );
-          return Array.from(new Uint8Array(digest))
-            .map((b) => b.toString(16).padStart(2, '0'))
-            .join('')
-            .slice(0, 24);
+        function saveSession(code, role, showCode) {
+          const payload = JSON.stringify({ code, role, showCode: Boolean(showCode) });
+          try { sessionStorage.setItem(SESSION_STORAGE_KEY, payload); } catch (err) {}
+          try { localStorage.setItem(SESSION_STORAGE_KEY, payload); } catch (err) {}
         }
 
+        function loadSavedSession() {
+          for (const store of [sessionStorage, localStorage]) {
+            try {
+              const raw = store.getItem(SESSION_STORAGE_KEY);
+              if (!raw) continue;
+              const parsed = JSON.parse(raw);
+              if (parsed && typeof parsed.code === 'string' && parsed.code.trim().length >= 4) {
+                return {
+                  code: parsed.code.trim().toUpperCase(),
+                  role: parsed.role === 'host' ? 'host' : 'join',
+                  showCode: Boolean(parsed.showCode)
+                };
+              }
+            } catch (err) {}
+          }
+          return null;
+        }
+
+        function clearSavedSession() {
+          try { sessionStorage.removeItem(SESSION_STORAGE_KEY); } catch (err) {}
+          try {
+            const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (!activeRoomCode || !parsed || String(parsed.code || '').toUpperCase() === activeRoomCode) {
+              localStorage.removeItem(SESSION_STORAGE_KEY);
+            }
+          } catch (err) {}
+        }
+
+        // Hash room codes with SHA-256 so raw codes are never sent to signaling servers
+        async function deriveRoomId(code) {
+          const normalized = String(code || '').trim().toUpperCase();
+          const data = new TextEncoder().encode(normalized);
+          const combined = new Uint8Array(APP_SALT.length + data.length);
+          combined.set(APP_SALT, 0);
+          combined.set(data, APP_SALT.length);
+          if (crypto && crypto.subtle && crypto.subtle.digest) {
+            const digest = await crypto.subtle.digest('SHA-256', combined);
+            return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
+          }
+          let h1 = 0xdeadbeef;
+          let h2 = 0x41c6ce57;
+          for (let i = 0; i < combined.length; i++) {
+            const ch = combined[i];
+            h1 = Math.imul(h1 ^ ch, 2654435761);
+            h2 = Math.imul(h2 ^ ch, 1597334677);
+          }
+          h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+          h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+          return ((h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0') + '00000000').slice(0, 24);
+        }
+
+        // Derive an AES-256-GCM encryption key from the shared room code via PBKDF2
         async function deriveKeyFromCode(code) {
-          const keyMaterial = await crypto.subtle.importKey(
+          const normalized = String(code || '').trim().toUpperCase();
+          const baseKey = await crypto.subtle.importKey(
             'raw',
-            new TextEncoder().encode(code.trim().toUpperCase()),
+            new TextEncoder().encode(normalized),
             'PBKDF2',
             false,
             ['deriveKey']
           );
           cryptoKey = await crypto.subtle.deriveKey(
-            { name: 'PBKDF2', salt: APP_SALT, iterations: 100000, hash: 'SHA-256' },
-            keyMaterial,
+            {
+              name: 'PBKDF2',
+              salt: APP_SALT,
+              iterations: 100000,
+              hash: 'SHA-256'
+            },
+            baseKey,
             { name: 'AES-GCM', length: 256 },
             false,
             ['encrypt', 'decrypt']
           );
+          return cryptoKey;
         }
 
         async function encryptPayload(obj) {
-          if (!cryptoKey) throw new Error('Encryption key not ready');
-          const iv = crypto.getRandomValues(new Uint8Array(12));
+          if (!cryptoKey) throw new Error('Missing encryption key');
+          const iv = new Uint8Array(12);
+          crypto.getRandomValues(iv);
           const encoded = new TextEncoder().encode(JSON.stringify(obj));
           const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, cryptoKey, encoded);
           return {
@@ -1563,105 +1620,130 @@
         }
 
         async function decryptPayload(packet) {
-          if (!cryptoKey) throw new Error('Encryption key not ready');
+          if (!cryptoKey) throw new Error('Missing encryption key');
           const iv = VoyageUtils.base64ToBytes(packet.iv);
           const ct = VoyageUtils.base64ToBytes(packet.ct);
           const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, cryptoKey, ct);
           return JSON.parse(new TextDecoder().decode(plainBuf));
         }
 
-        function parseSessionRaw(raw) {
-          if (!raw) return null;
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed.code === 'string' && parsed.code.trim().length >= 4) {
-            return {
-              code: parsed.code.trim().toUpperCase(),
-              role: parsed.role === 'host' ? 'host' : 'join',
-              showCode: Boolean(parsed.showCode)
-            };
+        function isWebSocketBlockedError(err) {
+          if (!err) return false;
+          const name = (err && err.name) || '';
+          const code = err && err.code;
+          const msg = String((err && err.message) || err || '').toLowerCase();
+          if (name === 'SecurityError' || code === 18) {
+            return msg.includes('websocket') ||
+              msg.includes('wss://') ||
+              msg.includes('insecure') ||
+              msg.includes('blocked') ||
+              msg.includes('restricted') ||
+              msg.includes('not permitted') ||
+              msg.includes('network');
           }
-          return null;
+          return msg.includes('websocket') && (
+            msg.includes('securityerror') ||
+            msg.includes('not allowed') ||
+            msg.includes('blocked by') ||
+            msg.includes('disabled in this')
+          );
         }
 
-        // Save per-tab (sessionStorage) so separate tabs keep distinct rooms on reload, plus localStorage for fresh reopen
-        function saveSession(code, role, showCode) {
-          const serialized = JSON.stringify({ code, role, showCode });
-          try { sessionStorage.setItem(SESSION_STORAGE_KEY, serialized); } catch (err) {}
-          try { localStorage.setItem(SESSION_STORAGE_KEY, serialized); } catch (err) {}
-        }
-
-        function loadSavedSession() {
+        function isCanvasWebSocketBlocked() {
+          if (sandboxFallbackMode) return true;
           try {
-            const tabSess = parseSessionRaw(sessionStorage.getItem(SESSION_STORAGE_KEY));
-            if (tabSess) return tabSess;
-          } catch (err) {}
-          try {
-            return parseSessionRaw(localStorage.getItem(SESSION_STORAGE_KEY));
-          } catch (err) {}
-          return null;
-        }
-
-        function clearSavedSession() {
-          try { sessionStorage.removeItem(SESSION_STORAGE_KEY); } catch (err) {}
-          try {
-            const cur = parseSessionRaw(localStorage.getItem(SESSION_STORAGE_KEY));
-            if (!cur || !activeRoomCode || cur.code === activeRoomCode) {
-              localStorage.removeItem(SESSION_STORAGE_KEY);
+            const proto = window.location ? window.location.protocol : '';
+            if (proto === 'about:' || proto === 'data:' || proto === 'blob:') return true;
+            const ws = window.WebSocket;
+            if (typeof ws !== 'function') return true;
+            if (!ws.prototype || typeof ws.prototype.send !== 'function' || typeof ws.prototype.close !== 'function') {
+              return true;
             }
-          } catch (err) {}
+            try {
+              const probe = new ws();
+              try { probe.close(); } catch (err) {}
+            } catch (err) {
+              if (isWebSocketBlockedError(err)) return true;
+            }
+            return false;
+          } catch (err) {
+            return isWebSocketBlockedError(err);
+          }
         }
 
         function getDataChannel(c) {
-          return c ? (c.dataChannel || c._dc || null) : null;
+          if (!c) return null;
+          return c.dataChannel || c._dc || null;
         }
 
         function isChannelOpen(c) {
           if (!c) return false;
           const dc = getDataChannel(c);
-          if (dc) return dc.readyState === 'open';
+          if (dc && typeof dc.readyState === 'string') {
+            return dc.readyState === 'open';
+          }
           return Boolean(c.open);
         }
 
         function isConnReady() {
-          if (!conn || awaitingApproval) return false;
-          const dc = getDataChannel(conn);
-          if (dc) return dc.readyState === 'open' && connReady;
-          return Boolean(conn.open && connReady);
+          return Boolean(conn && connReady && conn.__voyageStage !== 'closed' && isChannelOpen(conn));
         }
 
         function isCurrentConnAlive() {
-          if (!isConnReady()) return false;
-          if (sandboxFallbackMode) return true;
-          return Date.now() - lastPongAt <= STALE_TIMEOUT_MS + 3500;
+          if (!conn || conn.__voyageStage === 'closed') return false;
+          if (!isConnReady() && !isChannelOpen(conn)) return false;
+          return !lastPongAt || (Date.now() - lastPongAt < STALE_TIMEOUT_MS + 4000);
         }
 
         function safeSendPacket(packet) {
-          if (!isConnReady()) return false;
+          if (!isConnReady()) {
+            lastSendError = 'Connection is not ready';
+            return false;
+          }
           try {
             conn.send(packet);
+            lastSendError = '';
             return true;
           } catch (err) {
+            lastSendError = (err && (err.message || err.name)) || 'Send failed';
+            console.warn('Voyage send failed:', err);
             return false;
           }
         }
 
-        function sendControlFrame(targetConn, payload) {
-          if (!targetConn || !cryptoKey) return Promise.resolve();
-          return encryptPayload(payload)
-            .then((pkt) => {
-              try { targetConn.send(pkt); } catch (err) {}
-            })
-            .catch(() => {});
+        function getLastSendError() {
+          return lastSendError;
         }
 
-        function closeGracefullyWithFrame(targetConn, payload, delayMs = 120) {
-          if (!targetConn) return;
-          targetConn.__voyageStage = 'closed';
-          sendControlFrame(targetConn, payload).finally(() => {
-            setTimeout(() => {
-              try { targetConn.close(); } catch (err) {}
-            }, delayMs);
-          });
+        // Size raw file chunks so double-base64 + AES-GCM JSON stays under the negotiated SCTP limit
+        function getRecommendedChunkSize() {
+          if (sandboxFallbackMode) return 48 * 1024;
+          const sctpMax = conn && conn.peerConnection && conn.peerConnection.sctp
+            ? conn.peerConnection.sctp.maxMessageSize
+            : 0;
+          if (typeof sctpMax === 'number' && sctpMax >= 65536) {
+            return 24 * 1024; // ~43.8 KB serialized JSON packet
+          }
+          if (typeof sctpMax === 'number' && sctpMax > 0) {
+            const safePacket = Math.max(4096, sctpMax - 2048);
+            const raw = Math.floor(((safePacket - 512) * 9) / 16);
+            return VoyageUtils.clamp(Math.floor(raw / 3) * 3, 1536, 24 * 1024);
+          }
+          return 8 * 1024; // ~14.7 KB serialized JSON packet (safe under 16 KB universal SCTP floor)
+        }
+
+        async function sendControlFrame(targetConn, payload) {
+          if (!targetConn || targetConn.__voyageStage === 'closed' || !cryptoKey || !isChannelOpen(targetConn)) {
+            return false;
+          }
+          try {
+            const packet = await encryptPayload(payload);
+            if (targetConn.__voyageStage === 'closed') return false;
+            targetConn.send(packet);
+            return true;
+          } catch (err) {
+            return false;
+          }
         }
 
         function buildHelloPayload(type = 'hello') {
@@ -1673,211 +1755,235 @@
           };
         }
 
-        function clearPendingConn(sendDecline = false, reason = 'closed') {
+        function watchIceState(c, isOpenedFn) {
+          clearInterval(icePollTimer);
+          icePollTimer = setInterval(() => {
+            if (conn !== c || c.__voyageStage === 'closed') {
+              clearInterval(icePollTimer);
+              return;
+            }
+            const pc = c.peerConnection;
+            if (!pc) return;
+            const ice = pc.iceConnectionState;
+            if (ice === 'failed') {
+              clearInterval(icePollTimer);
+              if (!isOpenedFn()) {
+                emitState({ state: 'waiting', label: 'Direct P2P blocked', subText: 'Network blocked P2P — retrying...' });
+                scheduleAutoRetry();
+              }
+            } else if (ice === 'disconnected' && isOpenedFn()) {
+              emitState({ subText: 'Signal dropped — reconnecting...' });
+            } else if ((ice === 'connected' || ice === 'completed') && isOpenedFn()) {
+              clearInterval(icePollTimer);
+            }
+          }, 600);
+        }
+
+        function startHeartbeat(c) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = setInterval(() => {
+            if (conn !== c || c.__voyageStage === 'closed') {
+              clearInterval(heartbeatTimer);
+              return;
+            }
+            if (lastPongAt && Date.now() - lastPongAt > STALE_TIMEOUT_MS) {
+              connReady = false;
+              clearInterval(heartbeatTimer);
+              emitState({ state: 'waiting', label: 'Reconnecting...', subText: 'Link timed out — reconnecting...' });
+              c.__voyageStage = 'closed';
+              try { c.close(); } catch (err) {}
+              scheduleAutoRetry();
+              return;
+            }
+            if (isChannelOpen(c)) {
+              sendControlFrame(c, { t: 'ping' });
+            }
+          }, HEARTBEAT_MS);
+        }
+
+        function clearPendingConn(sendDecline = false, reason = '') {
           clearTimeout(pendingTimer);
-          pendingTimer = null;
-          VoyageEvents.emit('connection:approval-cleared', {});
-          const prevPending = pendingConn;
+          const target = pendingConn;
           pendingConn = null;
           pendingPeerInfo = null;
-          if (prevPending) {
-            if (sendDecline) {
-              closeGracefullyWithFrame(prevPending, { t: 'declined', reason });
-            } else {
-              prevPending.__voyageStage = 'closed';
-              try { prevPending.close(); } catch (err) {}
-            }
+          VoyageEvents.emit('connection:approval-cleared', {});
+          if (!target) return;
+          if (sendDecline) {
+            sendControlFrame(target, { t: 'declined', reason });
+            target.__voyageStage = 'closed';
+            setTimeout(() => {
+              try { target.close(); } catch (err) {}
+            }, 180);
+          } else {
+            target.__voyageStage = 'closed';
+            try { target.close(); } catch (err) {}
           }
         }
 
-        function clearConnTimers() {
-          clearTimeout(signalTimer);
+        function promotePendingConn(silent = false) {
+          clearTimeout(pendingTimer);
+          const next = pendingConn;
+          const info = pendingPeerInfo;
+          pendingConn = null;
+          pendingPeerInfo = null;
+          VoyageEvents.emit('connection:approval-cleared', {});
+          if (!next || next.__voyageStage === 'closed') return;
+
+          const prev = conn;
+          if (prev && prev !== next) {
+            prev.__voyageStage = 'closed';
+            connReady = false;
+            clearInterval(heartbeatTimer);
+            clearInterval(icePollTimer);
+            if (!silent) {
+              sendControlFrame(prev, { t: 'kicked' });
+              setTimeout(() => {
+                try { prev.close(); } catch (err) {}
+              }, 180);
+            } else {
+              try { prev.close(); } catch (err) {}
+            }
+          }
+          attachConnection(next, 'Connected · Encrypted', {
+            isJoiner: false,
+            sendImmediateAck: true,
+            peerInfo: info
+          });
+        }
+
+        function handleIncomingWhileOccupied(incoming) {
+          incoming.__voyageStage = 'pending';
+          let resolved = false;
+
+          const onPendingData = async (packet) => {
+            if (incoming.__voyageStage !== 'pending' || resolved || !packet || !packet.iv || !packet.ct) return;
+            try {
+              const payload = await decryptPayload(packet);
+              if (incoming.__voyageStage !== 'pending' || resolved || !payload || payload.t !== 'hello') return;
+              resolved = true;
+
+              const info = {
+                tabId: payload.tabId || '',
+                deviceId: payload.deviceId || '',
+                label: payload.label || 'Another device'
+              };
+
+              // Allow the same tab reloading to reconnect seamlessly without prompting
+              if (info.tabId && activePeerTabId && info.tabId === activePeerTabId) {
+                const prev = conn;
+                if (prev && prev !== incoming) {
+                  prev.__voyageStage = 'closed';
+                  try { prev.close(); } catch (err) {}
+                }
+                attachConnection(incoming, 'Connected · Encrypted', {
+                  isJoiner: false,
+                  sendImmediateAck: true,
+                  peerInfo: info
+                });
+                return;
+              }
+
+              // Inform newcomer it is waiting while keeping the current connection live
+              sendControlFrame(incoming, { t: 'busy' });
+              if (pendingConn && pendingConn !== incoming) {
+                clearPendingConn(true, 'replaced');
+              }
+              pendingConn = incoming;
+              pendingPeerInfo = info;
+              VoyageEvents.emit('connection:approval-needed', {
+                newLabel: info.label,
+                currentLabel: activePeerLabel || 'Current device'
+              });
+              clearTimeout(pendingTimer);
+              pendingTimer = setTimeout(() => {
+                if (pendingConn === incoming) {
+                  clearPendingConn(true, 'timeout');
+                }
+              }, 45000);
+            } catch (err) {
+              // Quietly reject strangers whose encryption key does not match
+              incoming.__voyageStage = 'closed';
+              try { incoming.close(); } catch (closeErr) {}
+            }
+          };
+
+          const onPendingClose = () => {
+            if (incoming.__voyageStage === 'pending' && pendingConn === incoming) {
+              clearPendingConn(false);
+            }
+          };
+
+          incoming.on('data', onPendingData);
+          incoming.on('close', onPendingClose);
+          incoming.on('error', onPendingClose);
+        }
+
+        function handleBusySignal(c) {
+          if (conn !== c) return;
+          awaitingApproval = true;
           clearTimeout(connectWatchTimer);
           clearTimeout(retryTimer);
-          clearTimeout(reconnectTimer);
           clearTimeout(awaitingWaitTimer);
-          clearInterval(icePollTimer);
-          clearInterval(heartbeatTimer);
-          signalTimer = null;
-          connectWatchTimer = null;
-          retryTimer = null;
-          reconnectTimer = null;
-          awaitingWaitTimer = null;
-          icePollTimer = null;
-          heartbeatTimer = null;
+          emitState({
+            state: 'waiting',
+            label: 'Waiting for approval...',
+            subText: 'Room occupied — waiting for host approval...'
+          });
+          awaitingWaitTimer = setTimeout(() => {
+            if (conn === c && awaitingApproval) {
+              handleHostStopSignal(c, 'Approval timed out', 'Host did not respond — press Retry');
+            }
+          }, 50000);
         }
 
-        function scheduleAutoRetry(customDelay = null, action = null) {
-          if (!activeRoomCode || isClosingPeer || isConnReady() || pausedByHost || awaitingApproval) return;
-          clearTimeout(retryTimer);
-          const delays = [1600, 2600, 4200, 6500];
-          const delay = typeof customDelay === 'number'
-            ? customDelay
-            : delays[Math.min(autoRetryAttempt, delays.length - 1)] + Math.floor(Math.random() * 500);
-          if (typeof customDelay !== 'number') {
-            autoRetryAttempt += 1;
-          }
-          const seqSnapshot = sessionSeq;
-          retryTimer = setTimeout(() => {
-            retryTimer = null;
-            if (!activeRoomCode || isClosingPeer || isConnReady() || pausedByHost || awaitingApproval || seqSnapshot !== sessionSeq) return;
-            if (action) action();
-            else retryConnection(true);
-          }, delay);
-        }
-
-        function isWebSocketBlockedError(err) {
-          if (!err) return false;
-          if (err.code === 18) return true;
-          const name = String(err.name || '');
-          const msg = String(err.message || err || '');
-          if (/securityerror/i.test(name) && /websocket|insecure|blocked|construct/i.test(msg)) return true;
-          // Avoid matching Chromium's normal zero-arg TypeError ("Failed to construct 'WebSocket': 1 argument required")
-          if (/websocket/i.test(msg) && /blocked|security|sandbox|not allowed|disallowed/i.test(msg)) return true;
-          if (/operation is insecure/i.test(msg)) return true;
-          return false;
-        }
-
-        function isCanvasWebSocketBlocked() {
-          if (sandboxFallbackMode) return true;
-          try {
-            const proto = window.location.protocol;
-            if (proto === 'about:' || proto === 'data:' || proto === 'blob:') return true;
-            const ws = window.WebSocket;
-            if (typeof ws !== 'function') return true;
-            if (!ws.prototype || typeof ws.prototype.send !== 'function' || typeof ws.prototype.close !== 'function') return true;
-            const desc = Object.getOwnPropertyDescriptor(window, 'WebSocket');
-            if (desc && desc.writable === false && !desc.configurable) return true;
-            const src = Function.prototype.toString.call(ws);
-            if (!/\[native code\]/.test(src)) return true;
-            try {
-              new ws();
-            } catch (probeErr) {
-              if (isWebSocketBlockedError(probeErr)) return true;
-            }
-          } catch (err) {
-            return true;
-          }
-          return false;
-        }
-
-        function createEventedConn(sendFn, closeFn) {
-          const handlers = { open: [], data: [], close: [], error: [] };
-          const obj = {
-            open: false,
-            on(evt, fn) {
-              if (handlers[evt]) handlers[evt].push(fn);
-            },
-            emit(evt, arg) {
-              if (evt === 'open') obj.open = true;
-              if (evt === 'close') obj.open = false;
-              (handlers[evt] || []).forEach((fn) => fn(arg));
-            },
-            send(data) { sendFn(data); },
-            close() {
-              closeFn();
-              obj.emit('close');
-            }
-          };
-          return obj;
-        }
-
-        function createBroadcastConnection(roomId, role) {
-          if (typeof BroadcastChannel === 'undefined') return null;
-          let ch;
-          try {
-            ch = new BroadcastChannel(`voyage-link-${roomId}`);
-          } catch (err) {
-            return null;
-          }
-          localChannel = ch;
-          const c = createEventedConn(
-            (data) => {
-              try { ch.postMessage({ __payload: data }); } catch (err) {}
-            },
-            () => {
-              try { ch.close(); } catch (err) {}
-              if (localChannel === ch) localChannel = null;
-            }
-          );
-
-          ch.onmessage = (e) => {
-            const msg = e.data;
-            if (!msg) return;
-            if (msg.__sys === 'hello' || msg.__sys === 'host-ready') {
-              if (!c.open) c.emit('open');
-              try { ch.postMessage({ __sys: 'ack' }); } catch (err) {}
-              return;
-            }
-            if (msg.__sys === 'ack') {
-              if (!c.open) c.emit('open');
-              return;
-            }
-            if (msg.__payload !== undefined) {
-              if (!c.open) c.emit('open');
-              c.emit('data', msg.__payload);
-            }
-          };
-
-          try {
-            ch.postMessage({ __sys: role === 'host' ? 'host-ready' : 'hello' });
-          } catch (err) {}
-          return c;
-        }
-
-        function cleanupPeer() {
-          clearConnTimers();
-          clearPendingConn(false);
-          connReady = false;
+        function handleHostStopSignal(c, label, subText) {
+          pausedByHost = true;
           awaitingApproval = false;
-          activePeerTabId = '';
-          activePeerDeviceId = '';
-          activePeerLabel = '';
-          isClosingPeer = true;
-          if (conn) {
-            conn.__voyageStage = 'closed';
-            try { conn.close(); } catch (err) {}
-            conn = null;
-          }
-          if (localChannel) {
-            try { localChannel.close(); } catch (err) {}
-            localChannel = null;
-          }
-          if (peer) {
-            try { peer.destroy(); } catch (err) {}
-            peer = null;
-          }
-          isClosingPeer = false;
+          connReady = false;
+          c.__voyageStage = 'closed';
+          clearTimeout(connectWatchTimer);
+          clearTimeout(retryTimer);
+          clearTimeout(awaitingWaitTimer);
+          clearInterval(heartbeatTimer);
+          clearInterval(icePollTimer);
+          try { c.close(); } catch (err) {}
+          emitState({ state: 'offline', label, subText });
+          toast(subText);
+        }
+
+        function scheduleAutoRetry(delayMs, fn) {
+          clearTimeout(retryTimer);
+          if (pausedByHost || awaitingApproval || !activeRoomCode) return;
+          const wait = typeof delayMs === 'number'
+            ? delayMs
+            : Math.min(12000, Math.round(1200 * Math.pow(1.45, Math.min(autoRetryAttempt, 6))));
+          autoRetryAttempt += 1;
+          retryTimer = setTimeout(() => {
+            if (pausedByHost || awaitingApproval || !activeRoomCode || isConnReady()) return;
+            if (typeof fn === 'function') fn();
+            else retryConnection(true);
+          }, wait);
         }
 
         function wakeReconnect() {
-          if (!activeRoomCode || isClosingPeer || isConnReady() || sandboxFallbackMode || pausedByHost || awaitingApproval) return;
-          if (peer && !peer.destroyed) {
-            if (peer.disconnected) {
-              try { peer.reconnect(); } catch (err) {}
-              return;
-            }
-            if (peer.open && activeRoomRole === 'host' && !conn) return;
-            const dc = getDataChannel(conn);
-            if (dc && dc.readyState === 'connecting') return;
+          if (!activeRoomCode || pausedByHost || awaitingApproval || isConnReady()) return;
+          if (peer && !peer.destroyed && peer.disconnected) {
+            try { peer.reconnect(); } catch (err) { scheduleAutoRetry(); }
+            return;
           }
-          autoRetryAttempt = 0;
-          scheduleAutoRetry(400);
+          if (!peer || peer.destroyed || (!conn && activeRoomRole === 'join')) {
+            retryConnection(true);
+          }
         }
 
         function bindDisconnectReconnect(currentPeer) {
           currentPeer.on('disconnected', () => {
-            if (isClosingPeer || peer !== currentPeer || currentPeer.destroyed) return;
-            if (!isConnReady()) {
-              emitState({ state: 'waiting', label: 'Reconnecting...', subText: 'Relay dropped — reconnecting...' });
-            }
+            if (peer !== currentPeer || isClosingPeer || currentPeer.destroyed || !activeRoomCode) return;
             clearTimeout(reconnectTimer);
             reconnectTimer = setTimeout(() => {
-              if (isClosingPeer || peer !== currentPeer || currentPeer.destroyed) return;
+              if (peer !== currentPeer || isClosingPeer || currentPeer.destroyed) return;
               try {
-                if (currentPeer.disconnected && !currentPeer.destroyed) {
-                  currentPeer.reconnect();
-                }
+                currentPeer.reconnect();
               } catch (err) {
                 scheduleAutoRetry();
               }
@@ -1885,252 +1991,176 @@
           });
         }
 
+        function cleanupPeer() {
+          isClosingPeer = true;
+          clearTimeout(signalTimer);
+          clearTimeout(connectWatchTimer);
+          clearTimeout(retryTimer);
+          clearTimeout(reconnectTimer);
+          clearTimeout(pendingTimer);
+          clearTimeout(awaitingWaitTimer);
+          clearInterval(icePollTimer);
+          clearInterval(heartbeatTimer);
+
+          if (pendingConn) {
+            const pConn = pendingConn;
+            pendingConn = null;
+            pendingPeerInfo = null;
+            pConn.__voyageStage = 'closed';
+            try { pConn.close(); } catch (err) {}
+            VoyageEvents.emit('connection:approval-cleared', {});
+          }
+
+          if (conn) {
+            const oldConn = conn;
+            conn = null;
+            oldConn.__voyageStage = 'closed';
+            try { oldConn.close(); } catch (err) {}
+          }
+
+          connReady = false;
+          awaitingApproval = false;
+          activePeerTabId = '';
+          activePeerDeviceId = '';
+          activePeerLabel = '';
+
+          if (peer) {
+            const oldPeer = peer;
+            peer = null;
+            try { oldPeer.destroy(); } catch (err) {}
+          }
+
+          if (localChannel) {
+            const oldBc = localChannel;
+            localChannel = null;
+            try { oldBc.close(); } catch (err) {}
+          }
+
+          isClosingPeer = false;
+        }
+
+        function createEventedConn() {
+          const buckets = { open: [], data: [], close: [], error: [] };
+          const obj = {
+            open: false,
+            __voyageStage: 'active',
+            dataChannel: null,
+            peerConnection: null,
+            on(evt, fn) {
+              if (buckets[evt] && typeof fn === 'function') buckets[evt].push(fn);
+            },
+            off(evt, fn) {
+              if (!buckets[evt]) return;
+              buckets[evt] = buckets[evt].filter((h) => h !== fn);
+            },
+            emit(evt, arg) {
+              if (!buckets[evt]) return;
+              buckets[evt].slice().forEach((fn) => {
+                try { fn(arg); } catch (err) {}
+              });
+            },
+            send() {},
+            close() {}
+          };
+          return obj;
+        }
+
+        function createBroadcastConnection(roomId, role) {
+          const c = createEventedConn();
+          if (typeof BroadcastChannel === 'undefined') return c;
+          const bc = new BroadcastChannel(`voyage-local-${roomId}`);
+          localChannel = bc;
+          let openedOnce = false;
+          let closedOnce = false;
+
+          const markOpen = () => {
+            if (openedOnce || closedOnce || c.__voyageStage === 'closed') return;
+            openedOnce = true;
+            c.open = true;
+            c.emit('open');
+          };
+
+          const markClose = () => {
+            if (closedOnce) return;
+            closedOnce = true;
+            c.open = false;
+            c.__voyageStage = 'closed';
+            if (localChannel === bc) localChannel = null;
+            try { bc.close(); } catch (err) {}
+            c.emit('close');
+          };
+
+          c.send = (packet) => {
+            if (closedOnce || c.__voyageStage === 'closed') {
+              throw new Error('Local relay closed');
+            }
+            bc.postMessage({ __voyageData: packet, from: CLIENT_TAB_ID });
+          };
+
+          c.close = () => {
+            if (closedOnce) return;
+            try { bc.postMessage({ __voyageCtrl: 'bye', from: CLIENT_TAB_ID }); } catch (err) {}
+            markClose();
+          };
+
+          bc.addEventListener('message', (event) => {
+            const msg = event.data;
+            if (!msg || msg.from === CLIENT_TAB_ID || closedOnce || c.__voyageStage === 'closed') return;
+            if (msg.__voyageCtrl === 'hello' || msg.__voyageCtrl === 'host-ready') {
+              try { bc.postMessage({ __voyageCtrl: 'ack', from: CLIENT_TAB_ID }); } catch (err) {}
+              markOpen();
+              return;
+            }
+            if (msg.__voyageCtrl === 'ack') {
+              markOpen();
+              return;
+            }
+            if (msg.__voyageCtrl === 'bye') {
+              markClose();
+              return;
+            }
+            if (msg.__voyageData) {
+              c.emit('data', msg.__voyageData);
+            }
+          });
+
+          try {
+            bc.postMessage({
+              __voyageCtrl: role === 'host' ? 'host-ready' : 'hello',
+              from: CLIENT_TAB_ID
+            });
+          } catch (err) {}
+          return c;
+        }
+
         function activateLocalFallback(roomId, code, role, showCode) {
           sandboxFallbackMode = true;
-          cleanupPeer();
+          clearTimeout(signalTimer);
+          clearTimeout(connectWatchTimer);
+          clearTimeout(retryTimer);
+          if (peer) {
+            const oldPeer = peer;
+            peer = null;
+            try { oldPeer.destroy(); } catch (err) {}
+          }
+          if (localChannel) {
+            const oldBc = localChannel;
+            localChannel = null;
+            try { oldBc.close(); } catch (err) {}
+          }
+          const localConn = createBroadcastConnection(roomId, role);
           emitState({
             active: true,
             code,
             showCode,
+            showQr: Boolean(showCode && role === 'host'),
             state: 'waiting',
             label: showCode ? `${code} · Local Relay` : 'Local Relay',
-            subText: showCode ? 'Click code to copy · Local relay' : 'Local relay ready'
+            subText: 'Open another tab to pair locally'
           });
-          const bc = createBroadcastConnection(roomId, role);
-          if (bc) {
-            attachConnection(bc, 'Connected · Local Relay', { isJoiner: false, isLocalRelay: true });
-          }
-        }
-
-        function watchIceState(c, isOpenedFn) {
-          clearInterval(icePollTimer);
-          let polls = 0;
-          let boundPc = null;
-
-          const bindPc = (pc) => {
-            if (!pc || pc === boundPc) return;
-            boundPc = pc;
-            const onState = () => {
-              if (conn !== c) return;
-              const st = pc.iceConnectionState || pc.connectionState;
-              if (!isOpenedFn() && !awaitingApproval && (st === 'checking' || st === 'new')) {
-                emitState({ state: 'waiting', label: 'Pairing...', subText: 'Establishing direct link...' });
-              } else if (st === 'failed') {
-                connReady = false;
-                awaitingApproval = false;
-                clearTimeout(connectWatchTimer);
-                clearTimeout(awaitingWaitTimer);
-                clearInterval(heartbeatTimer);
-                emitState({ state: 'waiting', label: 'Reconnecting...', subText: 'Direct link dropped — retrying...' });
-                scheduleAutoRetry();
-              }
-            };
-            pc.addEventListener('iceconnectionstatechange', onState);
-            pc.addEventListener('connectionstatechange', onState);
-            onState();
-          };
-
-          if (c.peerConnection) {
-            bindPc(c.peerConnection);
-            return;
-          }
-          icePollTimer = setInterval(() => {
-            polls += 1;
-            if (conn !== c || isOpenedFn() || polls > 25) {
-              clearInterval(icePollTimer);
-              icePollTimer = null;
-              return;
-            }
-            if (c.peerConnection) {
-              clearInterval(icePollTimer);
-              icePollTimer = null;
-              bindPc(c.peerConnection);
-            }
-          }, 200);
-        }
-
-        function startHeartbeat(c) {
-          clearInterval(heartbeatTimer);
-          lastPongAt = Date.now();
-          heartbeatTimer = setInterval(() => {
-            if (conn !== c || isClosingPeer) {
-              clearInterval(heartbeatTimer);
-              heartbeatTimer = null;
-              return;
-            }
-            if (!isConnReady() || Date.now() - lastPongAt > STALE_TIMEOUT_MS) {
-              clearInterval(heartbeatTimer);
-              heartbeatTimer = null;
-              connReady = false;
-              emitState({ state: 'waiting', label: 'Reconnecting...', subText: 'Connection lost — retrying...' });
-              scheduleAutoRetry(800);
-              return;
-            }
-            sendControlFrame(c, { t: 'ping' });
-          }, HEARTBEAT_MS);
-        }
-
-        function handleBusySignal(activeConn) {
-          if (conn !== activeConn) return;
-          awaitingApproval = true;
-          connReady = false;
-          clearTimeout(connectWatchTimer);
-          clearTimeout(retryTimer);
-          clearTimeout(awaitingWaitTimer);
-          emitState({ state: 'waiting', label: 'Waiting for approval...', subText: 'Room occupied — awaiting host decision...' });
-          toast('Room occupied — waiting for host approval');
-          awaitingWaitTimer = setTimeout(() => {
-            if (conn !== activeConn || !awaitingApproval) return;
-            handleHostStopSignal(activeConn, 'Request timed out', 'No response from host');
-          }, 65000);
-        }
-
-        function handleHostStopSignal(targetConn, statusLabel, toastLabel) {
-          if (conn !== targetConn) return;
-          pausedByHost = true;
-          awaitingApproval = false;
-          connReady = false;
-          clearConnTimers();
-          targetConn.__voyageStage = 'closed';
-          try { targetConn.close(); } catch (err) {}
-          conn = null;
-          emitState({ state: 'offline', label: statusLabel, subText: `${statusLabel} — tap Retry to ask again` });
-          toast(toastLabel);
-        }
-
-        function promotePendingConn(autoPromoted = false) {
-          if (!pendingConn) return;
-          const nextConn = pendingConn;
-          const nextInfo = pendingPeerInfo;
-          const prevConn = conn;
-
-          pendingConn = null;
-          pendingPeerInfo = null;
-          clearTimeout(pendingTimer);
-          pendingTimer = null;
-          VoyageEvents.emit('connection:approval-cleared', {});
-
-          if (prevConn && prevConn !== nextConn && !autoPromoted) {
-            closeGracefullyWithFrame(prevConn, { t: 'kicked', reason: 'switched' });
-          }
-
-          nextConn.__voyageStage = 'active';
-          attachConnection(nextConn, 'Connected · Encrypted', {
-            isJoiner: false,
-            sendImmediateAck: true,
-            peerInfo: nextInfo
-          });
-
-          const who = (nextInfo && nextInfo.label) || 'waiting device';
-          toast(autoPromoted ? `Previous device left — connected ${who}` : `Switched to ${who}`);
-        }
-
-        function handleIncomingWhileOccupied(incoming) {
-          incoming.__voyageStage = 'auth';
-          incoming.__voyageRoomId = activeRoomId || '';
-          let authDecrypt = Promise.resolve();
-          const authTimer = setTimeout(() => {
-            if (incoming.__voyageStage === 'auth') {
-              incoming.__voyageStage = 'closed';
-              try { incoming.close(); } catch (err) {}
-            }
-          }, 8000);
-
-          if (conn && isConnReady()) {
-            sendControlFrame(conn, { t: 'ping' });
-          }
-
-          incoming.on('close', () => {
-            clearTimeout(authTimer);
-            if (pendingConn === incoming) {
-              clearPendingConn(false);
-              toast('Waiting device canceled');
-            }
-            incoming.__voyageStage = 'closed';
-          });
-
-          incoming.on('error', () => {
-            clearTimeout(authTimer);
-            if (pendingConn === incoming) clearPendingConn(false);
-            incoming.__voyageStage = 'closed';
-          });
-
-          incoming.on('data', (packet) => {
-            if (incoming.__voyageStage !== 'auth' && incoming.__voyageStage !== 'pending') return;
-            if (!packet || !packet.iv || !packet.ct) return;
-            authDecrypt = authDecrypt.then(async () => {
-              if (incoming.__voyageStage !== 'auth' && incoming.__voyageStage !== 'pending') return;
-              try {
-                const payload = await decryptPayload(packet);
-                if (!payload || !payload.t) return;
-
-                if (incoming.__voyageStage === 'pending') {
-                  if (payload.t === 'ping') sendControlFrame(incoming, { t: 'pong' });
-                  return;
-                }
-
-                if (payload.t !== 'hello') return;
-                clearTimeout(authTimer);
-
-                if (!conn || !isCurrentConnAlive()) {
-                  incoming.__voyageStage = 'active';
-                  const prevConn = conn;
-                  attachConnection(incoming, 'Connected · Encrypted', {
-                    isJoiner: false,
-                    sendImmediateAck: true,
-                    peerInfo: payload
-                  });
-                  if (prevConn && prevConn !== incoming) {
-                    prevConn.__voyageStage = 'closed';
-                    try { prevConn.close(); } catch (err) {}
-                  }
-                  return;
-                }
-
-                // Same tab reloaded (or same device with stale link): swap seamlessly without prompting
-                const sameTab = payload.tabId && payload.tabId === activePeerTabId;
-                const sameDeviceStale = payload.deviceId && payload.deviceId === activePeerDeviceId && (Date.now() - lastPongAt > 7500);
-                if (sameTab || sameDeviceStale) {
-                  incoming.__voyageStage = 'active';
-                  const prevConn = conn;
-                  clearPendingConn(false);
-                  attachConnection(incoming, 'Connected · Encrypted', {
-                    isJoiner: false,
-                    sendImmediateAck: true,
-                    peerInfo: payload
-                  });
-                  if (prevConn && prevConn !== incoming) {
-                    prevConn.__voyageStage = 'closed';
-                    try { prevConn.close(); } catch (err) {}
-                  }
-                  return;
-                }
-
-                // Genuine second device/tab: keep current device online and ask the host
-                if (pendingConn && pendingConn !== incoming) {
-                  clearPendingConn(true, 'replaced');
-                }
-                incoming.__voyageStage = 'pending';
-                pendingConn = incoming;
-                pendingPeerInfo = {
-                  tabId: payload.tabId || '',
-                  deviceId: payload.deviceId || '',
-                  label: payload.label || 'Another device'
-                };
-                sendControlFrame(incoming, { t: 'busy', reason: 'awaiting-approval' });
-                VoyageEvents.emit('connection:approval-needed', {
-                  newLabel: pendingPeerInfo.label,
-                  currentLabel: activePeerLabel
-                });
-                pendingTimer = setTimeout(() => {
-                  if (pendingConn === incoming) clearPendingConn(true, 'timeout');
-                }, 60000);
-              } catch (err) {
-                clearTimeout(authTimer);
-                incoming.__voyageStage = 'closed';
-                try { incoming.close(); } catch (e) {}
-              }
-            });
+          attachConnection(localConn, 'Connected · Local Relay', {
+            isJoiner: role === 'join',
+            isLocalRelay: true
           });
         }
 
@@ -2603,10 +2633,13 @@
         async function waitForBufferDrain() {
           const dc = getDataChannel(conn);
           if (!dc) return;
+          const highWater = 128 * 1024;
+          const lowWater = 64 * 1024;
           let waited = 0;
-          while (dc.readyState === 'open' && dc.bufferedAmount > 256 * 1024 && waited < 40) {
+          while (dc.readyState === 'open' && dc.bufferedAmount > highWater && waited < 600) {
             await new Promise((r) => setTimeout(r, 25));
             waited += 1;
+            if (dc.bufferedAmount <= lowWater) break;
           }
         }
 
@@ -2696,6 +2729,8 @@
           requestDisconnect,
           performDisconnect,
           sendEncrypted,
+          getLastSendError,
+          getRecommendedChunkSize,
           waitForBufferDrain,
           keepCurrentPeer,
           switchToPendingPeer,
@@ -2717,7 +2752,7 @@
         const VALID_RETENTIONS = ['0', '1', '7', '30'];
         const DAY_MS = 24 * 60 * 60 * 1000;
         const PRUNE_INTERVAL_MS = 15 * 60 * 1000;
-        const CHUNK_SIZE = 48 * 1024;
+        const FALLBACK_CHUNK_SIZE = 8 * 1024;
 
         let db = null;
         let vaultScope = 'room'; // 'room' | 'all'
@@ -3245,6 +3280,13 @@
             const entry = incomingFiles[payload.id];
             if (!entry) return;
             delete incomingFiles[payload.id];
+            for (let i = 0; i < entry.totalChunks; i++) {
+              if (entry.chunks[i] === undefined) {
+                setTransferProgress(0, `Incomplete file: ${entry.name}`, false);
+                toast(`Transfer interrupted for ${entry.name}`);
+                return;
+              }
+            }
             const blob = new Blob(entry.chunks, { type: entry.type });
             addChatMessage({ dir: 'in', fileBlob: blob, fileName: entry.name, fileSize: entry.size });
             saveToVault({ kind: 'file', dir: 'in', name: entry.name, size: entry.size, blob, roomId: entry.roomId });
@@ -3307,20 +3349,29 @@
         }
 
         async function sendFiles(fileList) {
-          if (!fileList || !fileList.length) return;
+          const files = fileList ? Array.from(fileList) : [];
+          if (!files.length) return;
           const st = VoyageConnection.getState();
-          if (!st.connected || !st.hasKey) {
-            toast('Wait for connection to send files');
+          if (!st.roomCode || !st.hasKey) {
+            toast('Open Connection to pair two devices first', () => {
+              VoyageEvents.emit('ui:open-panel', { panel: 'connect' });
+            });
             return;
           }
-          for (const file of Array.from(fileList)) {
+          if (!st.connected) {
+            toast(st.awaitingApproval ? 'Waiting for host approval to send files' : 'Reconnecting — wait until paired to send files');
+            if (!st.pausedByHost && !st.awaitingApproval) VoyageConnection.wakeReconnect();
+            return;
+          }
+          for (const file of files) {
             await sendSingleFile(file);
           }
         }
 
         async function sendSingleFile(file) {
           const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-          const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+          const chunkSize = VoyageConnection.getRecommendedChunkSize() || FALLBACK_CHUNK_SIZE;
+          const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
           const startTs = performance.now();
           const fileRoomId = VoyageConnection.getState().roomId || '';
 
@@ -3334,12 +3385,12 @@
               size: file.size,
               totalChunks
             });
-            if (!metaOk) throw new Error('Link lost');
+            if (!metaOk) throw new Error(VoyageConnection.getLastSendError() || 'Link lost');
 
             for (let idx = 0; idx < totalChunks; idx++) {
               await VoyageConnection.waitForBufferDrain();
-              const start = idx * CHUNK_SIZE;
-              const end = Math.min(file.size, start + CHUNK_SIZE);
+              const start = idx * chunkSize;
+              const end = Math.min(file.size, start + chunkSize);
               const buf = await file.slice(start, end).arrayBuffer();
               const chunkOk = await VoyageConnection.sendEncrypted({
                 t: 'file-chunk',
@@ -3347,18 +3398,18 @@
                 idx,
                 data: VoyageUtils.bytesToBase64(new Uint8Array(buf))
               });
-              if (!chunkOk) throw new Error('Link lost');
+              if (!chunkOk) throw new Error(VoyageConnection.getLastSendError() || 'Link lost');
               const ratio = file.size > 0 ? end / file.size : 1;
               const elapsed = Math.max(0.05, (performance.now() - startTs) / 1000);
               const rate = VoyageUtils.formatBytes(end / elapsed) + '/s';
               setTransferProgress(ratio, `Shipping ${file.name} · ${Math.round(ratio * 100)}% (${rate})`, true);
-              if (idx % 3 === 2) {
+              if (idx % 6 === 5) {
                 await new Promise((r) => setTimeout(r, 4));
               }
             }
 
             const doneOk = await VoyageConnection.sendEncrypted({ t: 'file-done', id });
-            if (!doneOk) throw new Error('Link lost');
+            if (!doneOk) throw new Error(VoyageConnection.getLastSendError() || 'Link lost');
 
             addChatMessage({ dir: 'out', fileBlob: file, fileName: file.name, fileSize: file.size });
             saveToVault({ kind: 'file', dir: 'out', name: file.name, size: file.size, blob: file, roomId: fileRoomId });
@@ -3373,8 +3424,9 @@
             });
             VoyageEvents.emit('chat:sent-file', { name: file.name });
           } catch (err) {
-            setTransferProgress(0, 'Transfer failed', false);
-            toast(`Failed to send ${file.name}`);
+            const reason = (err && err.message) ? err.message : 'Transfer failed';
+            setTransferProgress(0, `Transfer failed (${reason})`, false);
+            toast(`Failed to send ${file.name}: ${reason}`);
           }
         }
 
@@ -3427,10 +3479,24 @@
           document.getElementById('clearHistoryBtn').addEventListener('click', requestClearHistory);
           document.getElementById('clearVaultHistoryBtn').addEventListener('click', requestClearHistory);
 
-          dropZone.addEventListener('click', () => fileInput.click());
+          fileInput.addEventListener('click', (e) => e.stopPropagation());
+          dropZone.addEventListener('click', (e) => {
+            if (e.target === fileInput) return;
+            fileInput.click();
+          });
+          dropZone.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              fileInput.click();
+            }
+          });
           fileInput.addEventListener('change', (e) => {
-            sendFiles(e.target.files);
-            e.target.value = '';
+            const input = e.target;
+            const files = input.files ? Array.from(input.files) : [];
+            sendFiles(files).finally(() => {
+              input.value = '';
+            });
           });
           dropZone.addEventListener('dragover', (e) => {
             e.preventDefault();
